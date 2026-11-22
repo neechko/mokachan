@@ -289,7 +289,9 @@ function progressBar(percent, width = 12) {
   return "█".repeat(filled) + "░".repeat(Math.max(0, width - filled));
 }
 
-// Single consolidated block: XP, progress, and traits shown ONCE.
+// Single consolidated block. No raw ceilings, no daily cap, no duplicate
+// trait section. The cap still applies in calculateRelationshipGain; it
+// just is not exposed to the user.
 export function formatRelationshipForDisplay(profile) {
   const lines = [];
 
@@ -308,11 +310,9 @@ export function formatRelationshipForDisplay(profile) {
   }
 
   lines.push("");
-  lines.push(`Trust: **${profile.trustLabel}** · ${profile.trust}/${profile.traitCap}`);
-  lines.push(`Comfort: **${profile.comfortLabel}** · ${profile.comfort}/${profile.traitCap}`);
-  lines.push(`Familiarity: **${profile.familiarityLabel}** · ${profile.familiarity}/${profile.traitCap}`);
-  lines.push("");
-  lines.push(`-# Trait ceiling at this level: ${profile.traitCap}/100. Daily XP cap: ${REL_XP_DAILY_CAP}.`);
+  lines.push(`Trust: **${profile.trustLabel}**`);
+  lines.push(`Comfort: **${profile.comfortLabel}**`);
+  lines.push(`Familiarity: **${profile.familiarityLabel}**`);
 
   return lines.join("\n");
 }

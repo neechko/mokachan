@@ -1,16 +1,39 @@
-# Sensitive files
+# ---- Secrets ----
+# Catch .env, .env.local, .env.production, *.env, while keeping the example.
+.env
+.env.*
 *.env
+!.env.example
 token.txt
+envbackup.txt
+
+# ---- Personal / scratch files ----
 plan.txt
 test_token.js
 log.txt
 all fitur.txt
 *backup
+
+# ---- Disabled / private modules ----
 music.js
 musicPlayer.js
+
+# ---- Dependencies ----
 node_modules/
+
+# ---- Local databases ----
 *.db
 *.sqlite
 *.sqlite3
-envbackup.txt
+
+# ---- Archives ----
 *.zip
+
+# ---- Runtime output ----
+logs/
+*.log
+commit-msg.txt
+
+# ---- OS junk ----
+.DS_Store
+Thumbs.db

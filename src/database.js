@@ -228,6 +228,16 @@ export async function initDB() {
     ADD COLUMN IF NOT EXISTS xp_day_date TEXT NOT NULL DEFAULT ''
   `;
 
+    await sql`
+    ALTER TABLE companion_memory
+    ADD COLUMN IF NOT EXISTS speech_style TEXT NOT NULL DEFAULT ''
+  `;
+
+  await sql`
+    ALTER TABLE companion_memory
+    ADD COLUMN IF NOT EXISTS style_sample_count INTEGER NOT NULL DEFAULT 0
+  `;
+
   return sql;
 }
 
@@ -804,6 +814,65 @@ export async function trimChannelLog(channelId, retain = 800) {
         LIMIT ${retain}
       )
   `;
+}
+
+// ==================== SPEECH STYLE STORAGE ====================
+
+export async function saveSpeechStyle(userId, profile) {
+  await sql`
+    UPDATE companion_memory
+    SET speech_style = ${JSON.stringify(profile || {})},
+        style_sample_count = ${Number(profile?.sampleCount) || 0}
+    WHERE user_id = ${userId}
+  `;
+}
+
+export async function getSpeechStyle(userId) {
+  const rows = await sql`
+    SELECT speech_style FROM companion_memory WHERE user_id = ${userId}
+  `;
+  const raw = rows[0]?.speech_style;
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+// Server-wide register, stored in the existing key-value table.
+export async function saveGuildStyle(guildId, profile) {
+  await sql`
+    INSERT INTO bot_settings (key, value)
+    VALUES (${`style:guild:${guildId}`}, ${JSON.stringify(profile || {})})
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  `;
+}
+
+export async function getGuildStyle(guildId) {
+  const rows = await sql`
+    SELECT value FROM bot_settings WHERE key = ${`style:guild:${guildId}`}
+  `;
+  const raw = rows[0]?.value;
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+// Recent messages by one author in one channel, for style sampling.
+export async function getAuthorChannelSamples(channelId, authorId, limit = 80) {
+  const rows = await sql`
+    SELECT content FROM channel_message_log
+    WHERE channel_id = ${channelId}
+      AND author_id = ${authorId}
+      AND is_bot = FALSE
+    ORDER BY id DESC
+    LIMIT ${limit}
+  `;
+  return rows.reverse().map((r) => r.content);
 }
 
 // Optional: for graceful shutdown in index.js

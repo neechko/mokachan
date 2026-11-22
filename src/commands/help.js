@@ -13,7 +13,7 @@ export async function handleHelpCommand(msg) {
       `**${PREFIX}${COMMANDS.clearHistory}** - Clear all history\n` +
       `**${PREFIX}${COMMANDS.stats}** - Gemini usage statistics\n` +
       `**${PREFIX}${COMMANDS.profil}** - View your closeness with ${BOT_NAME}\n` +
-      `**${PREFIX}${COMMANDS.resetcompanion}** - Reset companion memory\n` +
+      `**${PREFIX}${COMMANDS.resetcompanion}** - Reset companion memory"Gunakan dengan hati hati"\n` +
       `**${PREFIX}${COMMANDS.claim}** - Claim the currently active character\n` +
       `**${PREFIX}${COMMANDS.koleksi}** - View your character collection\n` +
       `**${PREFIX}${COMMANDS.setSpawnChannel}** - (admin) set the official character spawn channel\n` +

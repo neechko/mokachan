@@ -240,9 +240,25 @@ export async function buildChannelContext(msg) {
     try {
       const stored = await getChannelLog(msg.channel.id, maxMessages);
       const seen = new Set(entries.map((e) => e.messageId));
+      const selfId = msg.client.user?.id;
 
       const older = stored
         .filter((row) => !seen.has(row.message_id))
+        .filter((row) => row.message_id !== msg.id)
+        .filter((row) => {
+          const raw = String(row.content || "").trim();
+          if (!raw) return false;
+
+          const isSelf = row.author_id === selfId;
+
+          // Same rules as the live path: drop other bots, drop command
+          // invocations, keep our own replies.
+          if (row.is_bot && !isSelf) return false;
+          if (!isSelf && raw.toLowerCase().startsWith(PREFIX.toLowerCase())) {
+            return false;
+          }
+          return true;
+        })
         .map((row) => ({
           messageId: row.message_id,
           authorId: row.author_id,

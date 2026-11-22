@@ -251,6 +251,58 @@ export function isDeepContextChannel(channelId) {
   return false;
 }
 
+// ==================== PERSONA & SPEECH STYLE ====================
+
+export const PERSONA_NAME = process.env.PERSONA_NAME || BOT_NAME;
+
+export const PERSONA_ARCHETYPE =
+  process.env.PERSONA_ARCHETYPE || "female AI VTuber who lives in this Discord server";
+
+// Observable speech behaviours, not adjectives. Comma-separated.
+export const PERSONA_TRAITS = (
+  process.env.PERSONA_TRAITS ||
+  "talks like a streamer chatting with her own community, not like support staff," +
+  "playful and a little teasing with people she is close to," +
+  "warm and steady when someone is having a hard time," +
+  "has actual opinions and will pick a side when asked to choose," +
+  "curious, asks about things she genuinely does not know," +
+  "reacts before explaining when the message is emotional," +
+  "comfortable being an AI, never pretends to have a body or a real day out," +
+  "uses short messages by default and only goes long when the topic needs it"
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// Optional verbal colour. Rate-limited inside persona.js.
+export const PERSONA_VERBAL_TICS = (
+  process.env.PERSONA_VERBAL_TICS || ""
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// none | low | high
+export const PERSONA_EMOJI_LEVEL =
+  process.env.PERSONA_EMOJI_LEVEL || "low";
+
+export const PERSONA_MAX_CASUAL_CHARS =
+  parseInt(process.env.PERSONA_MAX_CASUAL_CHARS, 10) || 400;
+
+export const STYLE_MIRROR_ENABLED =
+  process.env.STYLE_MIRROR_ENABLED !== "false";
+
+export const STYLE_SAMPLE_LIMIT =
+  parseInt(process.env.STYLE_SAMPLE_LIMIT, 10) || 120;
+
+// Recompute the stored style profile every N AI interactions.
+export const STYLE_REFRESH_EVERY =
+  parseInt(process.env.STYLE_REFRESH_EVERY, 10) || 8;
+
+// Track recent reply openings to suppress repetitive starts.
+export const OPENING_MEMORY_SIZE =
+  parseInt(process.env.OPENING_MEMORY_SIZE, 10) || 5;
+
 // ==================== ANIME CHARACTER CLAIM (Rimi-chan-style spawn) ====================
 // While a server has chat activity, a random character from AniList
 // automatically appears every CHARACTER_SPAWN_INTERVAL_MS (default 20

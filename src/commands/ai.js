@@ -11,6 +11,45 @@ import {
   buildChannelContext,
 } from "../serverContext.js";
 import { formatForDiscord, splitForDiscord } from "../discordFormat.js";
+import { traceAiCall } from "../debugTrace.js";
+
+// Discord rejects messages over 2000 characters.
+const DISCORD_HARD_LIMIT = 2000;
+
+function inspectContext(sysPrompt) {
+  return {
+    systemPromptChars: sysPrompt.length,
+    hasLanguageBlock: sysPrompt.includes("[LANGUAGE"),
+    hasStyleBlock: sysPrompt.includes("ACTUALLY TYPES"),
+    hasServerVibe: sysPrompt.includes("[SERVER VIBE]"),
+    hasRoster: sysPrompt.includes("[SERVER ROSTER - AUTHORITATIVE]"),
+    rosterUnavailable: sysPrompt.includes("[SERVER ROSTER - UNAVAILABLE]"),
+    hasTranscript: sysPrompt.includes("[CHANNEL TRANSCRIPT"),
+    hasOpeningBlock: sysPrompt.includes("[OPENINGS YOU ALREADY USED"),
+  };
+}
+
+function parseStyleSnapshot(raw) {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw);
+    return {
+      confident: !!p.confident,
+      sampleCount: p.sampleCount ?? 0,
+      language: p.language ?? null,
+      formality: p.formality ?? null,
+      avgLength: p.avgLength ?? null,
+      casing: p.casing ?? null,
+      punctuation: p.punctuation ?? null,
+      emojiPerMessage: p.emojiPerMessage ?? null,
+      laughter: p.laughter ?? [],
+      particles: p.particles ?? [],
+      pronouns: p.pronouns ?? [],
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function handleAiCommand(client, msg, prompt) {
   const explicitMentions = [...msg.mentions.users.values()].filter(
@@ -31,19 +70,39 @@ export async function handleAiCommand(client, msg, prompt) {
     buildChannelContext(msg),
   ]);
 
-  const { messages, state } = await buildCompanionMessages(
-    msg.author.id,
+  const { messages, state, register, languageRule } =
+    await buildCompanionMessages(
+      msg.author.id,
+      prompt,
+      mentionedUsers,
+      channelContext,
+      rosterContext,
+      msg
+    );
+
+  const sysPrompt = messages[0]?.content || "";
+
+  const traceBase = {
+    userId: msg.author.id,
+    channelId: msg.channel.id,
+    guildId: msg.guild?.id || null,
     prompt,
-    mentionedUsers,
-    channelContext,
-    rosterContext
-  );
+    register: register?.key || null,
+    language: languageRule || null,
+    relationshipLevel: state?.relationship_xp ?? null,
+    interactionCount: state?.interaction_count ?? null,
+    styleProfile: parseStyleSnapshot(state?.speech_style),
+    mentionedUserIds: mentionedUsers.map((u) => u.id),
+    ...inspectContext(sysPrompt),
+    systemPrompt: sysPrompt,
+  };
 
   const thinkingMessage = await msg.reply(`${BOT_NAME} is thinking...`);
 
   const aiResponse = await callGemini(messages);
 
   if (!aiResponse) {
+    await traceAiCall({ ...traceBase, outcome: "provider_failed" });
     return thinkingMessage.edit(
       `${BOT_NAME} failed to get a response from the AI provider.`
     );
@@ -52,6 +111,7 @@ export async function handleAiCommand(client, msg, prompt) {
   const { result, model } = aiResponse;
 
   if (!result || !result.trim()) {
+    await traceAiCall({ ...traceBase, outcome: "empty_result", model });
     return thinkingMessage.edit(
       `${BOT_NAME} gathered information but could not compose a final answer.`
     );
@@ -59,8 +119,25 @@ export async function handleAiCommand(client, msg, prompt) {
 
   // Deterministic formatting: tables become lists, headings become bold.
   const cleaned = formatForDiscord(result);
-  const header = `**${BOT_NAME}**\n> Model: \`${model}\`\n\n`;
-  const chunks = splitForDiscord(cleaned, MAX_OUTPUT_CHARS - header.length);
+  //const header = `**${BOT_NAME}**\n> Model: \`${model}\`\n\n`;
+  const header = `\n`;
+
+  const budget = Math.min(MAX_OUTPUT_CHARS, DISCORD_HARD_LIMIT) - header.length;
+  const chunks = splitForDiscord(cleaned, budget);
+
+  await traceAiCall({
+    ...traceBase,
+    outcome: "ok",
+    model,
+    rawChars: result.length,
+    cleanedChars: cleaned.length,
+    rawHadTable: /\|.*\|/.test(result),
+    cleanedHadTable: /\|.*\|/.test(cleaned),
+    rawHadHeading: /^\s{0,3}#{1,6}\s/m.test(result),
+    chunkCount: chunks.length,
+    rawResult: result,
+    cleanedResult: cleaned,
+  });
 
   if (!chunks.length) {
     return thinkingMessage.edit(
@@ -76,17 +153,19 @@ export async function handleAiCommand(client, msg, prompt) {
   }
 
   // Persist the bot's own replies so the channel transcript stays complete.
-  for (const m of sentMessages) {
+  // Store the chunk text, not m.content, so the model header does not
+  // accumulate in the transcript and eat the context budget.
+  for (let i = 0; i < sentMessages.length; i++) {
     logChannelMessage({
       guildId: msg.guild?.id || null,
       channelId: msg.channel.id,
-      messageId: m.id,
+      messageId: sentMessages[i].id,
       authorId: client.user.id,
       authorName: BOT_NAME,
       isBot: true,
-      content: m.content,
+      content: chunks[i],
       replyToMessageId: msg.id,
-      createdAt: m.createdAt,
+      createdAt: sentMessages[i].createdAt,
     }).catch(() => {});
   }
 

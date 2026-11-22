@@ -13,9 +13,6 @@ function truncateEmbedValue(text, maxLength = 1024) {
   return text.slice(0, maxLength - 3) + "...";
 }
 
-// `mprofil` -> view your own relationship profile.
-// `mprofil @member` -> view what mokachan remembers about another member.
-// Public profiles are read-only and do not create a new companion row.
 export async function handleProfilCommand(msg) {
   const targetUser = msg.mentions.users.first() || msg.author;
   const isSelf = targetUser.id === msg.author.id;
@@ -42,6 +39,8 @@ export async function handleProfilCommand(msg) {
     ? profile.facts.map((f) => `- ${f}`).join("\n")
     : "(no notes yet)";
 
+  // Level, XP, progress, and traits all live in the description.
+  // Nothing below repeats them.
   const embed = new EmbedBuilder()
     .setTitle(
       isSelf
@@ -56,8 +55,8 @@ export async function handleProfilCommand(msg) {
         inline: true,
       },
       {
-        name: "Stage",
-        value: profile.label || relationship?.stageLabel || "Unknown",
+        name: "Interactions",
+        value: String(profile.interaction_count ?? 0),
         inline: true,
       },
       {
@@ -68,29 +67,6 @@ export async function handleProfilCommand(msg) {
     .setColor(0xff69b4)
     .setFooter({ text: BOT_NAME })
     .setTimestamp();
-
-  // Only show extra private stats when viewing your own profile.
-  if (isSelf) {
-    if (profile.interaction_count !== undefined) {
-      embed.addFields({
-        name: "Interactions",
-        value: String(profile.interaction_count),
-        inline: true,
-      });
-    }
-
-    if (relationship) {
-      embed.addFields({
-        name: "Trust / Comfort / Familiarity",
-        value: [
-          `Trust: **${relationship.trustLabel}**`,
-          `Comfort: **${relationship.comfortLabel}**`,
-          `Familiarity: **${relationship.familiarityLabel}**`,
-        ].join("\n"),
-        inline: false,
-      });
-    }
-  }
 
   return msg.reply({ embeds: [embed] });
 }
