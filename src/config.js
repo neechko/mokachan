@@ -211,6 +211,46 @@ export const RECENT_CONTEXT_MESSAGE_COUNT =
 export const RECENT_CONTEXT_TRIM_CHARS =
   parseInt(process.env.RECENT_CONTEXT_TRIM_CHARS, 10) || 200;
 
+  // ==================== SERVER & CHANNEL AWARENESS ====================
+
+// Channels that receive the extended transcript instead of the short one.
+// The spawn channel and notify channel are included automatically.
+export const AI_CONTEXT_CHANNEL_IDS = (
+  process.env.AI_CONTEXT_CHANNEL_IDS || ""
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+export const CHANNEL_CONTEXT_MAX_MESSAGES =
+  parseInt(process.env.CHANNEL_CONTEXT_MAX_MESSAGES, 10) || 120;
+
+export const CHANNEL_CONTEXT_TRIM_CHARS =
+  parseInt(process.env.CHANNEL_CONTEXT_TRIM_CHARS, 10) || 400;
+
+export const CHANNEL_CONTEXT_MAX_CHARS =
+  parseInt(process.env.CHANNEL_CONTEXT_MAX_CHARS, 10) || 9000;
+
+export const CHANNEL_LOG_ENABLED =
+  process.env.CHANNEL_LOG_ENABLED !== "false";
+
+export const CHANNEL_LOG_RETAIN_COUNT =
+  parseInt(process.env.CHANNEL_LOG_RETAIN_COUNT, 10) || 800;
+
+export const SERVER_ROSTER_MAX_MEMBERS =
+  parseInt(process.env.SERVER_ROSTER_MAX_MEMBERS, 10) || 60;
+
+export const SERVER_ROSTER_CACHE_MS =
+  parseInt(process.env.SERVER_ROSTER_CACHE_MS, 10) || 5 * 60 * 1000;
+
+export function isDeepContextChannel(channelId) {
+  if (!channelId) return false;
+  if (AI_CONTEXT_CHANNEL_IDS.includes(channelId)) return true;
+  if (DEFAULT_SPAWN_CHANNEL_ID && channelId === DEFAULT_SPAWN_CHANNEL_ID) return true;
+  if (NOTIFY_CHANNEL_ID && channelId === NOTIFY_CHANNEL_ID) return true;
+  return false;
+}
+
 // ==================== ANIME CHARACTER CLAIM (Rimi-chan-style spawn) ====================
 // While a server has chat activity, a random character from AniList
 // automatically appears every CHARACTER_SPAWN_INTERVAL_MS (default 20

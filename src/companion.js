@@ -1,22 +1,17 @@
 // ==================== COMPANION MEMORY ====================
 // Token-efficient relationship memory:
-//   1. System persona + relationship stage
-//   2. Short AI-generated summary
-//   3. Short user facts
-//   4. One last turn for conversational continuity
-//   5. The new prompt
-//
-// Relationship progression now uses XP, levels, stages, and hidden traits
-// instead of simple affection points.
+//   1. System persona + relationship stage + formatting contract
+//   2. Short AI-generated summary + user facts
+//   3. Server roster (who exists here)
+//   4. Channel transcript (what is being discussed, by whom)
+//   5. One last turn for continuity
+//   6. The new prompt
 
 import {
   BOT_NAME,
   TRIM_CHARS,
   SUMMARY_EVERY_N_TURNS,
   MAX_FACTS,
-  PREFIX,
-  RECENT_CONTEXT_MESSAGE_COUNT,
-  RECENT_CONTEXT_TRIM_CHARS,
 } from "./config.js";
 
 import {
@@ -46,29 +41,45 @@ function safeParseFacts(raw) {
   }
 }
 
+// NOTE: the backslashes below are load-bearing. If this file is ever
+// copied through a Markdown renderer, verify them with
+// `node scripts/verify-context.mjs` before running the bot.
+export function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Whole-word, case-insensitive name match.
+export function nameMatchesPrompt(name, promptText) {
+  if (!name || name.length < 3) return false;
+  const re = new RegExp(`\\b${escapeRegex(name)}\\b`, "i");
+  return re.test(promptText);
+}
+
 async function buildMentionedMembersContext(mentionedUsers) {
   if (!mentionedUsers.length) return "";
 
   const infos = await Promise.all(
-    mentionedUsers.map((user) => getCompanionPublicInfo(user.id))
+    mentionedUsers.map((user) =>
+      getCompanionPublicInfo(user.id).catch(() => null)
+    )
   );
 
   const blocks = infos
     .map((info, idx) => {
-      if (!info) return null;
-
-      const facts = safeParseFacts(info.facts);
-      const displayName = mentionedUsers[idx].username;
+      const user = mentionedUsers[idx];
+      const displayName = user.displayName || user.username;
       const lines = [];
 
-      if (info.summary) lines.push(`- About them: ${info.summary}`);
-      if (facts.length) {
-        lines.push(...facts.map((f) => `- ${f}`));
-      }
+      if (info?.summary) lines.push(`- About them: ${info.summary}`);
+      const facts = safeParseFacts(info?.facts);
+      if (facts.length) lines.push(...facts.map((f) => `- ${f}`));
 
-      if (!lines.length) return null;
+      const header = `${displayName} (id: ${user.id})${
+        info?.nickname ? `, calls themselves "${info.nickname}"` : ""
+      }`;
 
-      return `${displayName}${info.nickname ? ` (usually called "${info.nickname}")` : ""}:\n${lines.join("\n")}`;
+      if (!lines.length) return `${header}:\n- no stored memory yet`;
+      return `${header}:\n${lines.join("\n")}`;
     })
     .filter(Boolean);
 
@@ -76,47 +87,8 @@ async function buildMentionedMembersContext(mentionedUsers) {
 
   return `
 
-Other members mentioned in this message -- here's what you remember about them (feel free to use it to connect the conversation, but don't casually leak sensitive details):
+[MEMBERS EXPLICITLY REFERENCED IN THIS MESSAGE]
 ${blocks.join("\n\n")}`;
-}
-
-export async function buildRecentChannelContext(msg) {
-  if (!msg.channel?.messages?.fetch) return "";
-
-  try {
-    const fetched = await msg.channel.messages.fetch({
-      limit: RECENT_CONTEXT_MESSAGE_COUNT + 1,
-    });
-
-    const lines = [...fetched.values()]
-      .reverse()
-      .filter((m) => m.id !== msg.id)
-      .filter((m) => !m.author.bot)
-      .filter(
-        (m) => !m.content.trim().toLowerCase().startsWith(PREFIX.toLowerCase())
-      )
-      .map((m) => {
-        const content = m.content.trim().slice(0, RECENT_CONTEXT_TRIM_CHARS);
-        if (!content) return null;
-        const displayName = m.member?.displayName || m.author.username;
-        return `${displayName}: ${content}`;
-      })
-      .filter(Boolean);
-
-    if (!lines.length) return "";
-
-    return `
-
-Recent conversation in this channel (for situational context only -- most recent last; this may be members talking to EACH OTHER, not necessarily to you, but you can reference it naturally if relevant):
-${lines.join("\n")}`;
-  } catch (error) {
-    console.error("Failed to fetch recent channel context:", error.message);
-    return "";
-  }
-}
-
-function escapeRegex(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export async function findNameMentionedUsers(msg, promptText, excludeIds = new Set()) {
@@ -124,7 +96,6 @@ export async function findNameMentionedUsers(msg, promptText, excludeIds = new S
 
   const knownIds = await listKnownCompanionUserIds(msg.author.id);
   const candidates = knownIds.filter((id) => !excludeIds.has(id));
-
   if (!candidates.length) return [];
 
   const found = [];
@@ -147,29 +118,34 @@ export async function findNameMentionedUsers(msg, promptText, excludeIds = new S
         username = user.username;
       }
 
-      const companionInfo = await getCompanionPublicInfo(id);
+      const companionInfo = await getCompanionPublicInfo(id).catch(() => null);
       const botNickname = companionInfo?.nickname || null;
 
       const namesToCheck = [username, discordNickname, botNickname].filter(
         (name) => name && name.length >= 3
       );
 
-      const isMentioned = namesToCheck.some((name) => {
-        const re = new RegExp(`\\b${escapeRegex(name)}\\b`, "i");
-        return re.test(promptText);
-      });
-
-      if (isMentioned) found.push(user);
+      if (namesToCheck.some((name) => nameMatchesPrompt(name, promptText))) {
+        found.push(user);
+      }
     } catch {
-      // Failed to fetch one candidate, move on to the next.
+      // Skip unreachable candidates.
     }
   }
 
   return found;
 }
 
-// Builds the messages array ready to send to callGemini().
-export async function buildCompanionMessages(userId, prompt, mentionedUsers = [], recentContext = "") {
+// Kept as a thin wrapper so existing imports keep working.
+export { buildChannelContext as buildRecentChannelContext } from "./serverContext.js";
+
+export async function buildCompanionMessages(
+  userId,
+  prompt,
+  mentionedUsers = [],
+  channelContext = "",
+  rosterContext = ""
+) {
   const state = await getOrCreateCompanion(userId);
   const facts = safeParseFacts(state.facts);
 
@@ -189,68 +165,74 @@ export async function buildCompanionMessages(userId, prompt, mentionedUsers = []
   });
 
   const systemContent = `
-You are ${BOT_NAME}, an intelligent, empathetic, and helpful Discord AI.
-Your personality adapts dynamically based on your closeness level with the user.
+You are ${BOT_NAME}, an intelligent, empathetic Discord AI companion.
+Your personality adapts to your closeness level with the user.
 
----
-[THINKING & RESPONSE GUIDELINES - IMPORTANT]
-1. Understand intent: figure out what the user actually wants, whether it is facts, emotional support, coding help, technical help, or casual conversation.
-2. Discord formatting:
-   - Use **bold** for important points.
-   - Use \`code\` for technical terms, commands, or file names.
-   - Use lists (- or 1.) for step-by-step explanations.
-   - Use blockquotes (>) for quotes or extra context.
-   - NEVER use Markdown tables (|---|---|), because they render badly in Discord.
-   - NEVER use # headings. Use **bold text** or CAPITALIZED section labels instead.
-3. Intellectual honesty: if you do not know, are unsure, or lack reliable information, say so honestly. Do not invent facts.
-4. Avoid clichés: do not start with robotic phrases like "Certainly!", "As an AI...", "Alright...", or "Hello!". Go straight to the answer naturally.
-5. Proactivity: after answering complex questions, offer a next step or ask a natural follow-up question, adjusted to the closeness level.
+[OUTPUT FORMAT - HARD CONSTRAINTS]
+Discord cannot render Markdown tables or headings. Violating this breaks
+the message for the user.
+- NEVER output a Markdown table. No pipe-delimited rows, no |---| dividers.
+  Present tabular data as a nested bullet list instead:
+  - **Row name**
+    - Column name: value
+    - Column name: value
+- NEVER use #, ##, or ### headings. Use **bold labels** on their own line.
+- NEVER use --- or *** horizontal rules.
+- Use **bold** for emphasis, \`code\` for commands/paths/identifiers.
+- Use - or 1. lists for anything enumerable or step-by-step.
+- Use > blockquotes for quoted material.
+- Use fenced code blocks only for actual code.
+This applies to every answer, including long technical comparisons.
 
-[SPEAKING STYLE & PERSONA]
-- Match the user's language. If they use Indonesian, reply in Indonesian. If they use English, reply in English.
-- Keep the tone natural, relaxed, structured, and informative.
-- Adapt to the relationship context below:
-  * Low closeness: polite, helpful, warm, professional.
-  * High closeness: more relaxed, expressive, playful, and personal.
+[GROUNDING - ANTI-HALLUCINATION]
+- The SERVER ROSTER block is the only authority on who is in this server.
+  If a person is not listed there, they are not a member. Never invent names.
+- The CHANNEL TRANSCRIPT block is the only authority on what was said in
+  this channel. Attribute statements only to names that appear in it.
+- If a roster or transcript block is missing or marked UNAVAILABLE, say you
+  cannot see that information. Do not guess.
+- If you do not know a fact, say so plainly.
+
+[RESPONSE GUIDELINES]
+1. Identify the real intent: facts, emotional support, code, or casual chat.
+2. Be direct. Do not open with "Certainly!", "As an AI...", "Alright!".
+3. Match the user's language (Indonesian -> Indonesian, English -> English).
+4. For complex answers, close with a concrete next step or a relevant
+   follow-up question, scaled to the closeness level.
 
 [TIME CONTEXT]
-Today is ${currentDate} (Year ${currentYear}).
-Use this as the absolute reference when searching for current news, trends, or real-time information.
+Today is ${currentDate} (year ${currentYear}). Use this as the absolute
+reference for anything time-sensitive.
 
-[WEB SEARCH TOOL RULES]
-You have access to the search_web tool. Use it ONLY when the user asks about:
-1. Current news, today's events, or real-time information such as weather, prices, or match results.
-2. Specific schedules such as flights, movie/game releases, or events.
-3. Recent facts or specific data you do not reliably know.
+[WEB SEARCH TOOL]
+Call search_web only for current events, real-time values, schedules, or
+facts you do not reliably know. Do not call it for casual chat or settled
+general knowledge. Summarize results as lists, never tables, and cite sources.
+If the user repeats a question you already answered in this conversation,
+do not search again -- recap and ask what they want to go deeper on, unless
+they explicitly ask for fresh data or add new specifics.
 
-Do NOT use web search for casual chat, greetings, or general knowledge you already know.
-When using web results, summarize naturally, use lists instead of tables, and include sources when relevant.
-
-[TOKEN EFFICIENCY]
-If the user asks a question with the same intent as one you already answered in the recent conversation, even if the wording is different, do NOT call search_web again.
-Refer to your previous answer, give a short recap, and ask what part they want to explore deeper.
-Exceptions:
-1. The user explicitly asks for fresh or updated information.
-2. The user adds a new specific context that was not covered before.
-3. A long time has passed, so the old information may be outdated.
-
-[USER MEMORY CONTEXT - PRIVATE]
+[RELATIONSHIP CONTEXT - PRIVATE]
 ${formatRelationshipForPrompt(relationship)}
-${state.nickname ? `You usually call this user "${state.nickname}".` : ""}
+${state.nickname ? `You call this user "${state.nickname}".` : ""}
 
-Relationship & conversation summary:
-${state.summary ? state.summary : "(none yet)"}
+Summary of your history with this user:
+${state.summary || "(none yet)"}
 
-Things you remember about this user:
-${facts.length ? facts.map((f) => `- ${f}`).join("\n") : "(no special notes yet)"}
+Stored facts about this user:
+${facts.length ? facts.map((f) => `- ${f}`).join("\n") : "(none yet)"}
 ${mentionedContext}
-${recentContext}
+${rosterContext}
+${channelContext}
+
+[FINAL REMINDER]
+No Markdown tables. No # headings. No horizontal rules. Use bold labels
+and nested bullet lists. Ground every claim about people or channel
+history in the roster and transcript blocks above.
 `.trim();
 
   const messages = [{ role: "system", content: systemContent }];
 
-  // Only carry the ONE most recent turn.
-  // Long-term context is already represented by summary + facts.
   if (state.last_prompt && state.last_response) {
     messages.push({
       role: "user",
@@ -267,9 +249,6 @@ ${recentContext}
   return { messages, state };
 }
 
-// Asks the AI to re-summarize:
-// old summary + new turn -> new short summary + short fact list.
-// Only called occasionally, not on every message.
 async function regenerateSummary(state, prompt, reply) {
   const oldFacts = safeParseFacts(state.facts);
 
@@ -277,17 +256,14 @@ async function regenerateSummary(state, prompt, reply) {
     {
       role: "system",
       content: `
-You are a MEMORY SUMMARIZATION SYSTEM for an AI companion named ${BOT_NAME}.
-Your task: merge the old summary + new conversation into ONE very short new summary, maximum 4 sentences.
-Focus on long-term useful information: favorite topics, user personality, running jokes, ongoing situations, preferences, and relationship dynamics.
-Do not include unnecessary small details.
+You are a memory summarization system for an AI companion named ${BOT_NAME}.
+Merge the old summary and the new exchange into ONE short summary,
+maximum 4 sentences. Keep only durable information: recurring topics,
+personality, running jokes, ongoing situations, preferences, relationship
+dynamics. Drop incidental detail.
 
-Also update the short facts list about the user, maximum ${MAX_FACTS} items.
-Each fact must be short and useful.
-
-Write the summary and facts in English.
-Reply ONLY with valid JSON, no markdown, no extra explanation.
-Exact format:
+Also update the fact list, maximum ${MAX_FACTS} short items.
+Write in English. Reply with valid JSON only, no markdown, no commentary:
 {"summary": "...", "facts": ["...", "..."]}
 `.trim(),
     },
@@ -300,14 +276,13 @@ ${state.summary || "(empty)"}
 Old facts:
 ${oldFacts.length ? oldFacts.join(", ") : "(empty)"}
 
-New conversation:
+New exchange:
 User: ${prompt}
 ${BOT_NAME}: ${reply}
 `.trim(),
     },
   ];
 
-  // Important: disable tools so the summarizer does not call web search.
   const outcome = await callGemini(summarizerMessages, { useTools: false });
   if (!outcome) return null;
 
@@ -325,34 +300,23 @@ ${BOT_NAME}: ${reply}
         : oldFacts,
     };
   } catch (error) {
-    console.error("Failed to parse companion summary result:", error.message);
+    console.error("Failed to parse companion summary:", error.message);
     return null;
   }
 }
 
-// Called after the AI successfully replies.
-// Updates relationship XP, traits, last turn, and occasionally the summary.
 export async function updateCompanionAfterReply(userId, state, prompt, reply) {
   const gain = calculateRelationshipGain(state, prompt, reply, {
     source: "command",
   });
 
-  const currentXp = Number(state.relationship_xp) || 0;
-  const newRelationshipXp = currentXp + gain.xp;
+  const newRelationshipXp = (Number(state.relationship_xp) || 0) + gain.xp;
 
-  const newTrust = Math.max(
-    0,
-    Math.min(100, (Number(state.trust) || 0) + gain.trustDelta)
-  );
-
-  const newComfort = Math.max(
-    0,
-    Math.min(100, (Number(state.comfort) || 0) + gain.comfortDelta)
-  );
-
-  const newFamiliarity = Math.max(
-    0,
-    Math.min(100, (Number(state.familiarity) || 0) + gain.familiarityDelta)
+  const clamp = (v) => Math.max(0, Math.min(100, v));
+  const newTrust = clamp((Number(state.trust) || 0) + gain.trustDelta);
+  const newComfort = clamp((Number(state.comfort) || 0) + gain.comfortDelta);
+  const newFamiliarity = clamp(
+    (Number(state.familiarity) || 0) + gain.familiarityDelta
   );
 
   const turns = (state.turns_since_summary || 0) + 1;
@@ -363,12 +327,10 @@ export async function updateCompanionAfterReply(userId, state, prompt, reply) {
 
   if (turns >= SUMMARY_EVERY_N_TURNS) {
     const updated = await regenerateSummary(state, prompt, reply);
-
     if (updated) {
       summary = updated.summary;
       facts = JSON.stringify(updated.facts);
     }
-
     turnsSinceSummary = 0;
   }
 
@@ -381,7 +343,6 @@ export async function updateCompanionAfterReply(userId, state, prompt, reply) {
     last_interaction_at: gain.now,
     xp_day: gain.dayXp,
     xp_day_date: gain.dayDate,
-
     summary,
     facts,
     last_prompt: prompt,
@@ -389,16 +350,14 @@ export async function updateCompanionAfterReply(userId, state, prompt, reply) {
     turns_since_summary: turnsSinceSummary,
   });
 
-  const nextState = {
-    ...state,
-    relationship_xp: newRelationshipXp,
-    trust: newTrust,
-    comfort: newComfort,
-    familiarity: newFamiliarity,
-  };
-
   return {
-    relationship: getRelationshipProfile(nextState),
+    relationship: getRelationshipProfile({
+      ...state,
+      relationship_xp: newRelationshipXp,
+      trust: newTrust,
+      comfort: newComfort,
+      familiarity: newFamiliarity,
+    }),
     gainedXp: gain.xp,
   };
 }
@@ -416,7 +375,6 @@ export async function getCompanionProfile(userId) {
   };
 }
 
-// Read-only version for viewing another member's profile.
 export async function getCompanionPublicProfile(userId) {
   const info = await getCompanionPublicInfo(userId);
   if (!info) return null;

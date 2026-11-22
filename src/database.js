@@ -69,6 +69,26 @@ export async function initDB() {
       model TEXT
     )
   `;
+  
+    await sql`
+    CREATE TABLE IF NOT EXISTS channel_message_log (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id TEXT,
+      channel_id TEXT NOT NULL,
+      message_id TEXT UNIQUE,
+      author_id TEXT,
+      author_name TEXT,
+      is_bot BOOLEAN NOT NULL DEFAULT FALSE,
+      content TEXT,
+      reply_to_message_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+
+  await sql`
+    CREATE INDEX IF NOT EXISTS idx_channel_log_channel_id_id
+    ON channel_message_log (channel_id, id DESC)
+  `;
 
   await sql`
     CREATE INDEX IF NOT EXISTS idx_history_user_id_id
@@ -728,6 +748,62 @@ export async function getDatabaseSizeBytes() {
   `;
 
   return Number(rows[0]?.bytes ?? 0);
+}
+
+// ==================== CHANNEL MESSAGE LOG ====================
+// Persistent channel transcript. Discord's fetch window is limited and
+// ephemeral; this lets registered context channels retain deeper history.
+
+export async function logChannelMessage({
+  guildId,
+  channelId,
+  messageId,
+  authorId,
+  authorName,
+  isBot = false,
+  content,
+  replyToMessageId = null,
+  createdAt = new Date(),
+}) {
+  const body = String(content || "").slice(0, 2000);
+  if (!body.trim()) return;
+
+  await sql`
+    INSERT INTO channel_message_log (
+      guild_id, channel_id, message_id, author_id, author_name,
+      is_bot, content, reply_to_message_id, created_at
+    )
+    VALUES (
+      ${guildId}, ${channelId}, ${messageId}, ${authorId}, ${authorName},
+      ${isBot}, ${body}, ${replyToMessageId}, ${createdAt}
+    )
+    ON CONFLICT (message_id) DO NOTHING
+  `;
+}
+
+export async function getChannelLog(channelId, limit = 120) {
+  const rows = await sql`
+    SELECT message_id, author_id, author_name, is_bot, content, created_at
+    FROM channel_message_log
+    WHERE channel_id = ${channelId}
+    ORDER BY id DESC
+    LIMIT ${limit}
+  `;
+
+  return rows.reverse();
+}
+
+export async function trimChannelLog(channelId, retain = 800) {
+  await sql`
+    DELETE FROM channel_message_log
+    WHERE channel_id = ${channelId}
+      AND id NOT IN (
+        SELECT id FROM channel_message_log
+        WHERE channel_id = ${channelId}
+        ORDER BY id DESC
+        LIMIT ${retain}
+      )
+  `;
 }
 
 // Optional: for graceful shutdown in index.js

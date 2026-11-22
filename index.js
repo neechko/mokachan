@@ -8,11 +8,17 @@ import {
   PREFIX,
   COMMANDS,
   GEMINI_MODELS,
+  CHANNEL_LOG_ENABLED,
+  CHANNEL_LOG_RETAIN_COUNT,
   validateConfig,
 } from "./src/config.js";
 
 import { commandMatches } from "./src/commandMatcher.js";
-import { initDB } from "./src/database.js";
+import {
+  initDB,
+  logChannelMessage,
+  trimChannelLog,
+} from "./src/database.js";
 
 import { handleAiCommand } from "./src/commands/ai.js";
 import { handleHistoryCommand } from "./src/commands/history.js";
@@ -27,12 +33,12 @@ import { handleProfilCommand } from "./src/commands/profil.js";
 import { handleResetCompanionCommand } from "./src/commands/resetCompanion.js";
 import { handleSetSpawnChannelCommand } from "./src/commands/setSpawnChannel.js";
 import { handleAdminCardCommand } from "./src/commands/adminCard.js";
+import { handleDiskUsageCommand } from "./src/commands/diskUsage.js";
+import { handleSetNicknameCommand } from "./src/commands/setNickname.js";
 
 import { maybeSpawnCharacter } from "./src/characterSpawn.js";
 import { recordPassiveMessage } from "./src/passiveLearning.js";
-import { handleDiskUsageCommand } from "./src/commands/diskUsage.js";
 import { runMaintenance } from "./src/maintenance.js";
-import { handleSetNicknameCommand } from "./src/commands/setNickname.js";
 
 validateConfig();
 
@@ -47,10 +53,14 @@ process.on("uncaughtException", (error) => {
 });
 
 // ==================== DISCORD CLIENT ====================
+// GuildMembers is required for the server roster in serverContext.js.
+// The SERVER MEMBERS INTENT toggle must also be enabled in the
+// Discord Developer Portal, otherwise guild.members.fetch() will fail.
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
@@ -88,15 +98,17 @@ client.on("shardResume", (shardId, replayedEvents) => {
 
 client.once("clientReady", async () => {
   console.log(`${BOT_NAME} is ready. Logged in as ${client.user.tag}`);
-  console.log(`Gemini fallback order: ${GEMINI_MODELS.join(" -> ")}`);
+  console.log(`AI fallback order: ${GEMINI_MODELS.join(" -> ")}`);
   console.log(`Prefix: ${PREFIX}`);
   console.log(`AI command: ${PREFIX}${COMMANDS.ai}`);
-
-  if (process.env.DATABASE_URL) {
-    console.log("Database: Neon PostgreSQL aktif.");
-  } else {
-    console.log("Database: DATABASE_URL tidak diset.");
-  }
+  console.log(
+    process.env.DATABASE_URL
+      ? "Database: Neon PostgreSQL connected."
+      : "Database: DATABASE_URL is not set."
+  );
+  console.log(
+    `Channel transcript logging: ${CHANNEL_LOG_ENABLED ? "enabled" : "disabled"}`
+  );
 
   if (!NOTIFY_CHANNEL_ID) {
     console.warn("CHANNEL_ID is not set.");
@@ -105,7 +117,6 @@ client.once("clientReady", async () => {
 
   try {
     const channel = await client.channels.fetch(NOTIFY_CHANNEL_ID);
-
     if (channel) {
       await channel.send(`${BOT_NAME} is online and ready.`);
     }
@@ -114,7 +125,7 @@ client.once("clientReady", async () => {
   }
 });
 
-// ==================== AUTOMATIC HOSTING DISK MAINTENANCE ====================
+// ==================== HOSTING DISK MAINTENANCE ====================
 
 const MAINTENANCE_INTERVAL_MS =
   parseInt(process.env.MAINTENANCE_INTERVAL_MS, 10) || 60 * 60 * 1000;
@@ -159,29 +170,22 @@ async function runHealthCheck() {
   healthCheckInFlight = true;
 
   try {
-    await withTimeout(
-      client.user.fetch(),
-      HEALTHCHECK_TIMEOUT_MS,
-      "Health check"
-    );
+    await withTimeout(client.user.fetch(), HEALTHCHECK_TIMEOUT_MS, "Health check");
 
     if (consecutiveHealthFailures > 0) {
       console.log("Discord connection recovered after previous failures.");
     }
-
     consecutiveHealthFailures = 0;
   } catch (error) {
     consecutiveHealthFailures += 1;
 
     console.error(
-      `Discord connection health check failed (${consecutiveHealthFailures}/${HEALTHCHECK_MAX_FAILURES}):`,
+      `Discord health check failed (${consecutiveHealthFailures}/${HEALTHCHECK_MAX_FAILURES}):`,
       error.message
     );
 
     if (consecutiveHealthFailures >= HEALTHCHECK_MAX_FAILURES) {
-      console.error(
-        "Discord connection appears to be zombied. Forcing restart..."
-      );
+      console.error("Discord connection appears zombied. Forcing restart...");
       process.exit(1);
     }
   } finally {
@@ -193,9 +197,44 @@ client.once("clientReady", () => {
   setInterval(runHealthCheck, HEALTHCHECK_INTERVAL_MS);
 });
 
+// ==================== CHANNEL TRANSCRIPT LOGGING ====================
+// Runs before the bot-author filter so the bot's own messages are also
+// stored. Retention trimming happens once per channel per process.
+
+const trimmedChannels = new Set();
+
+function recordChannelHistory(msg) {
+  if (!CHANNEL_LOG_ENABLED) return;
+  if (!msg.guild) return;
+  if (!msg.content?.trim()) return;
+
+  logChannelMessage({
+    guildId: msg.guild.id,
+    channelId: msg.channel.id,
+    messageId: msg.id,
+    authorId: msg.author.id,
+    authorName: msg.member?.displayName || msg.author.username,
+    isBot: msg.author.bot,
+    content: msg.content,
+    replyToMessageId: msg.reference?.messageId || null,
+    createdAt: msg.createdAt,
+  })
+    .then(() => {
+      if (trimmedChannels.has(msg.channel.id)) return;
+      trimmedChannels.add(msg.channel.id);
+      return trimChannelLog(msg.channel.id, CHANNEL_LOG_RETAIN_COUNT);
+    })
+    .catch((error) => {
+      console.error("Channel log error:", error.message);
+    });
+}
+
 // ==================== MESSAGE HANDLER ====================
 
 client.on("messageCreate", async (msg) => {
+  // Persist channel history first, including the bot's own replies.
+  recordChannelHistory(msg);
+
   if (msg.author.bot) return;
 
   const content = msg.content.trim();
@@ -272,13 +311,13 @@ client.on("messageCreate", async (msg) => {
       return;
     }
 
-       // ---- setnickname ----
-   const setNicknameCommand = `${PREFIX}${COMMANDS.setNickname}`;
-   if (commandMatches(content, setNicknameCommand)) {
-     const rawArgs = content.slice(setNicknameCommand.length).trim();
-     await handleSetNicknameCommand(msg, rawArgs);
-     return;
-   }
+    // ---- setnickname ----
+    const setNicknameCommand = `${PREFIX}${COMMANDS.setNickname}`;
+    if (commandMatches(content, setNicknameCommand)) {
+      const rawArgs = content.slice(setNicknameCommand.length).trim();
+      await handleSetNicknameCommand(msg, rawArgs);
+      return;
+    }
 
     // ---- resetcompanion ----
     const resetCompanionCommand = `${PREFIX}${COMMANDS.resetcompanion}`;
@@ -308,19 +347,10 @@ client.on("messageCreate", async (msg) => {
       return;
     }
 
-    // ---- diskusage: cek disk hosting + ukuran database Neon ----
+    // ---- diskusage ----
     const diskUsageCommand = `${PREFIX}${COMMANDS.diskusage}`;
     if (commandMatches(content, diskUsageCommand)) {
       await handleDiskUsageCommand(msg);
-      return;
-    }
-
-    // ---- vacuumconvert: tidak diperlukan lagi di Neon ----
-    const vacuumConvertCommand = `${PREFIX}${COMMANDS.vacuumconvert}`;
-    if (commandMatches(content, vacuumConvertCommand)) {
-      await msg.reply(
-        "Database sekarang memakai Neon PostgreSQL. Vacuum SQLite tidak diperlukan lagi karena PostgreSQL memakai autovacuum."
-      );
       return;
     }
 
@@ -335,10 +365,8 @@ client.on("messageCreate", async (msg) => {
     console.error(`Command "${content}" failed:`, error);
 
     await msg
-      .reply(
-        "Something went wrong processing this command. Please try again shortly."
-      )
-      .catch(() => { });
+      .reply("Something went wrong processing this command. Please try again shortly.")
+      .catch(() => {});
   }
 });
 
