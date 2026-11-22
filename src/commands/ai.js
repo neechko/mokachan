@@ -1,5 +1,5 @@
-import { BOT_NAME, MAX_OUTPUT_CHARS } from "../config.js";
-import { saveHistory, logChannelMessage } from "../database.js";
+import { BOT_NAME, MAX_OUTPUT_CHARS, calculateTokenCost } from "../config.js";
+import { saveHistory, logChannelMessage, logTokenUsage } from "../database.js";
 import { callGemini } from "../gemini.js";
 import {
   buildCompanionMessages,
@@ -119,7 +119,8 @@ export async function handleAiCommand(client, msg, prompt) {
 
   // Deterministic formatting: tables become lists, headings become bold.
   const cleaned = formatForDiscord(result);
-  //const header = `**${BOT_NAME}**\n> Model: \`${model}\`\n\n`;
+  
+  // Simple newline header (no model badge).
   const header = `\n`;
 
   const budget = Math.min(MAX_OUTPUT_CHARS, DISCORD_HARD_LIMIT) - header.length;
@@ -166,6 +167,25 @@ export async function handleAiCommand(client, msg, prompt) {
       content: chunks[i],
       replyToMessageId: msg.id,
       createdAt: sentMessages[i].createdAt,
+    }).catch(() => {});
+  }
+
+  // Log token usage with user context.
+  if (aiResponse.usage) {
+    const costUsd = calculateTokenCost(
+      model,
+      aiResponse.usage.prompt_tokens || 0,
+      aiResponse.usage.completion_tokens || 0
+    );
+
+    logTokenUsage({
+      userId: msg.author.id,
+      channelId: msg.channel.id,
+      guildId: msg.guild?.id || null,
+      model,
+      promptTokens: aiResponse.usage.prompt_tokens || 0,
+      completionTokens: aiResponse.usage.completion_tokens || 0,
+      costUsd,
     }).catch(() => {});
   }
 

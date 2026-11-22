@@ -39,6 +39,7 @@ import { handleSetNicknameCommand } from "./src/commands/setNickname.js";
 import { maybeSpawnCharacter } from "./src/characterSpawn.js";
 import { recordPassiveMessage } from "./src/passiveLearning.js";
 import { runMaintenance } from "./src/maintenance.js";
+import { handleUsageCommand } from "./src/commands/usage.js";
 
 validateConfig();
 
@@ -351,6 +352,13 @@ client.on("messageCreate", async (msg) => {
     const diskUsageCommand = `${PREFIX}${COMMANDS.diskusage}`;
     if (commandMatches(content, diskUsageCommand)) {
       await handleDiskUsageCommand(msg);
+      return;
+    }
+
+    // ---- usage ----
+    const usageCommand = `${PREFIX}${COMMANDS.usage}`;
+    if (commandMatches(content, usageCommand)) {
+      await handleUsageCommand(msg);
       return;
     }
 

@@ -69,6 +69,37 @@ export async function initDB() {
       model TEXT
     )
   `;
+
+    // ==================== TOKEN USAGE TRACKING ====================
+  await sql`
+    CREATE TABLE IF NOT EXISTS token_usage (
+      id BIGSERIAL PRIMARY KEY,
+      user_id TEXT,
+      channel_id TEXT,
+      guild_id TEXT,
+      model TEXT NOT NULL,
+      prompt_tokens INTEGER NOT NULL,
+      completion_tokens INTEGER NOT NULL,
+      total_tokens INTEGER NOT NULL,
+      cost_usd NUMERIC(10, 6),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+
+  await sql`
+    CREATE INDEX IF NOT EXISTS idx_token_usage_user_created
+    ON token_usage (user_id, created_at)
+  `;
+
+  await sql`
+    CREATE INDEX IF NOT EXISTS idx_token_usage_created
+    ON token_usage (created_at)
+  `;
+
+  await sql`
+    CREATE INDEX IF NOT EXISTS idx_token_usage_model_created
+    ON token_usage (model, created_at)
+  `;
   
     await sql`
     CREATE TABLE IF NOT EXISTS channel_message_log (
@@ -741,7 +772,7 @@ export async function getModelStats() {
         2
       ) AS rate
     FROM model_usage_stats
-    ORDER BY rate DESC
+    ORDER BY total DESC
   `;
 
   return rows.map((row) => ({
@@ -873,6 +904,169 @@ export async function getAuthorChannelSamples(channelId, authorId, limit = 80) {
     LIMIT ${limit}
   `;
   return rows.reverse().map((r) => r.content);
+}
+
+// ==================== TOKEN USAGE TRACKING ====================
+
+export async function logTokenUsage({
+  userId,
+  channelId,
+  guildId,
+  model,
+  promptTokens,
+  completionTokens,
+  costUsd = null,
+}) {
+  const totalTokens = promptTokens + completionTokens;
+
+  await sql`
+    INSERT INTO token_usage (
+      user_id, channel_id, guild_id, model,
+      prompt_tokens, completion_tokens, total_tokens, cost_usd
+    )
+    VALUES (
+      ${userId}, ${channelId}, ${guildId}, ${model},
+      ${promptTokens}, ${completionTokens}, ${totalTokens}, ${costUsd}
+    )
+  `;
+}
+
+export async function getTokenUsageStats(userId, days = 7) {
+  let rows;
+  
+  if (userId) {
+    rows = await sql`
+      SELECT
+        DATE(created_at) AS date,
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS total_prompt_tokens,
+        SUM(completion_tokens) AS total_completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+      FROM token_usage
+      WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
+        AND user_id = ${userId}
+      GROUP BY DATE(created_at)
+      ORDER BY date DESC
+    `;
+  } else {
+    rows = await sql`
+      SELECT
+        DATE(created_at) AS date,
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS total_prompt_tokens,
+        SUM(completion_tokens) AS total_completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+      FROM token_usage
+      WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
+      GROUP BY DATE(created_at)
+      ORDER BY date DESC
+    `;
+  }
+
+  return rows;
+}
+
+export async function getTokenUsageByModel(userId, days = 7) {
+  let rows;
+  
+  if (userId) {
+    rows = await sql`
+      SELECT
+        model,
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS total_prompt_tokens,
+        SUM(completion_tokens) AS total_completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+      FROM token_usage
+      WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
+        AND user_id = ${userId}
+      GROUP BY model
+      ORDER BY total_tokens DESC
+    `;
+  } else {
+    rows = await sql`
+      SELECT
+        model,
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS total_prompt_tokens,
+        SUM(completion_tokens) AS total_completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+      FROM token_usage
+      WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
+      GROUP BY model
+      ORDER BY total_tokens DESC
+    `;
+  }
+
+  return rows;
+}
+
+export async function getTopTokenUsers(days = 7, limit = 10) {
+  const rows = await sql`
+    SELECT
+      user_id,
+      COUNT(*) AS request_count,
+      SUM(total_tokens) AS total_tokens,
+      SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+    FROM token_usage
+    WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
+      AND user_id IS NOT NULL
+    GROUP BY user_id
+    ORDER BY total_tokens DESC
+    LIMIT ${limit}
+  `;
+
+  return rows;
+}
+
+export async function getTodayTokenUsage(userId) {
+  let rows;
+  
+  if (userId) {
+    rows = await sql`
+      SELECT
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS prompt_tokens,
+        SUM(completion_tokens) AS completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS cost_usd
+      FROM token_usage
+      WHERE DATE(created_at) = CURRENT_DATE
+        AND user_id = ${userId}
+    `;
+  } else {
+    rows = await sql`
+      SELECT
+        COUNT(*) AS request_count,
+        SUM(prompt_tokens) AS prompt_tokens,
+        SUM(completion_tokens) AS completion_tokens,
+        SUM(total_tokens) AS total_tokens,
+        SUM(COALESCE(cost_usd, 0)) AS cost_usd
+      FROM token_usage
+      WHERE DATE(created_at) = CURRENT_DATE
+    `;
+  }
+
+  return rows[0] || {
+    request_count: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+    cost_usd: 0,
+  };
+}
+
+export async function pruneTokenUsage(retainDays = 30) {
+  const result = await sql`
+    DELETE FROM token_usage
+    WHERE created_at < NOW() - ${retainDays} * INTERVAL '1 day'
+  `;
+
+  return result.count;
 }
 
 // Optional: for graceful shutdown in index.js

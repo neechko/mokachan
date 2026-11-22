@@ -18,6 +18,7 @@ export async function handleHelpCommand(msg) {
       `**${PREFIX}${COMMANDS.koleksi}** - View your character collection\n` +
       `**${PREFIX}${COMMANDS.setSpawnChannel}** - (admin) set the official character spawn channel\n` +
       `**${PREFIX}${COMMANDS.diskusage}** - Show disk usage breakdown\n` +
+      `**${PREFIX}${COMMANDS.usage} today/week/month/users** - Show model token usage breakdown\n` +
       `**${PREFIX}${COMMANDS.ping}** - Check latency\n` +
       `**${PREFIX}${COMMANDS.help}** - Show commands\n` +
       `**${PREFIX}${COMMANDS.setNickname}** - Set your nickname\n` +

@@ -7,14 +7,14 @@ import {
   AI_MAX_TOTAL_ATTEMPTS,
   AI_MODEL_COOLDOWN_MS,
   DEBUG_MODE,
+  calculateTokenCost,
 } from "./config.js";
-import { logModelUsage } from "./database.js";
+import { logModelUsage, logTokenUsage } from "./database.js";
 import { searchWeb } from "./webSearch.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rateLimitedUntil = new Map();
 
-// Helper: hanya log jika DEBUG_MODE=true
 function debugLog(...args) {
   if (DEBUG_MODE) console.log(...args);
 }
@@ -81,7 +81,6 @@ async function callModel(model, messages, budget, tools = null) {
         let errJson = {};
         try { errJson = JSON.parse(errText); } catch {}
 
-        // Error tetap selalu tampil (bukan debug)
         console.error(`AI [${model}] HTTP ${response.status}:`, errJson);
 
         if (response.status === 429) {
@@ -125,7 +124,13 @@ async function callModel(model, messages, budget, tools = null) {
       }
 
       await logModelUsage(model, true);
-      return { failed: false, result, message };
+
+      // Extract usage for upstream logging. Do not log here — the caller
+      // (ai.js or companion.js) has the user/channel/guild context that
+      // makes the record useful.
+      const usage = data.usage || null;
+
+      return { failed: false, result, message, usage };
     } catch (err) {
       console.error(`AI [${model}] Network error:`, err.message);
       if (attempt < AI_MAX_RETRIES) {
@@ -183,6 +188,7 @@ export async function callGemini(messages, options = {}) {
     let toolIterations = 0;
     const MAX_TOOL_ITERATIONS = 2;
     let finalResult = null;
+    let finalUsage = null;
     let modelFailed = false;
 
     while (toolIterations <= MAX_TOOL_ITERATIONS) {
@@ -194,7 +200,16 @@ export async function callGemini(messages, options = {}) {
         break;
       }
 
-      const { message, result } = out;
+      const { message, result, usage } = out;
+
+      // Accumulate usage across tool iterations
+      if (usage) {
+        if (!finalUsage) {
+          finalUsage = { prompt_tokens: 0, completion_tokens: 0 };
+        }
+        finalUsage.prompt_tokens += usage.prompt_tokens || 0;
+        finalUsage.completion_tokens += usage.completion_tokens || 0;
+      }
 
       if (message.tool_calls && message.tool_calls.length > 0) {
         toolIterations++;
@@ -237,13 +252,20 @@ export async function callGemini(messages, options = {}) {
       const finalOut = await callModel(model, currentMessages, budget, null);
       if (!finalOut.failed && finalOut.result) {
         finalResult = finalOut.result;
+        if (finalOut.usage) {
+          if (!finalUsage) {
+            finalUsage = { prompt_tokens: 0, completion_tokens: 0 };
+          }
+          finalUsage.prompt_tokens += finalOut.usage.prompt_tokens || 0;
+          finalUsage.completion_tokens += finalOut.usage.completion_tokens || 0;
+        }
       } else {
         modelFailed = true;
       }
     }
 
     if (!modelFailed && finalResult !== null) {
-      return { result: finalResult, model };
+      return { result: finalResult, model, usage: finalUsage };
     }
   }
 

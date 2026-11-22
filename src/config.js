@@ -187,6 +187,35 @@ export const REL_MIN_GAP_SECONDS =
 export const REL_XP_CURVE =
   parseInt(process.env.REL_XP_CURVE, 10) || 100;
 
+// ==================== TOKEN COST TRACKING ====================
+// Cost per 1K tokens in USD. Set your actual provider prices here.
+// Format: model_name_prefix:input_cost:output_cost
+// Example: "gpt-4o:0.005:0.015" means $0.005 per 1K input, $0.015 per 1K output
+
+export const TOKEN_COST_TABLE = (
+  process.env.TOKEN_COST_TABLE || ""
+)
+  .split(",")
+  .map((entry) => {
+    const [prefix, inputCost, outputCost] = entry.split(":");
+    if (!prefix || !inputCost || !outputCost) return null;
+    return {
+      prefix: prefix.trim(),
+      inputCost: parseFloat(inputCost) / 1000,
+      outputCost: parseFloat(outputCost) / 1000,
+    };
+  })
+  .filter(Boolean);
+
+export function calculateTokenCost(model, promptTokens, completionTokens) {
+  const rule = TOKEN_COST_TABLE.find((r) => model.startsWith(r.prefix));
+  if (!rule) return null;
+
+  return (
+    promptTokens * rule.inputCost + completionTokens * rule.outputCost
+  );
+}
+
 // ==================== PASSIVE LEARNING ====================
 // The bot quietly "listens" to ordinary chat (NOT commands) across
 // every channel it can access. Once PASSIVE_LEARN_BATCH_SIZE messages
@@ -211,7 +240,7 @@ export const RECENT_CONTEXT_MESSAGE_COUNT =
 export const RECENT_CONTEXT_TRIM_CHARS =
   parseInt(process.env.RECENT_CONTEXT_TRIM_CHARS, 10) || 200;
 
-  // ==================== SERVER & CHANNEL AWARENESS ====================
+// ==================== SERVER & CHANNEL AWARENESS ====================
 
 // Channels that receive the extended transcript instead of the short one.
 // The spawn channel and notify channel are included automatically.
@@ -242,14 +271,6 @@ export const SERVER_ROSTER_MAX_MEMBERS =
 
 export const SERVER_ROSTER_CACHE_MS =
   parseInt(process.env.SERVER_ROSTER_CACHE_MS, 10) || 5 * 60 * 1000;
-
-export function isDeepContextChannel(channelId) {
-  if (!channelId) return false;
-  if (AI_CONTEXT_CHANNEL_IDS.includes(channelId)) return true;
-  if (DEFAULT_SPAWN_CHANNEL_ID && channelId === DEFAULT_SPAWN_CHANNEL_ID) return true;
-  if (NOTIFY_CHANNEL_ID && channelId === NOTIFY_CHANNEL_ID) return true;
-  return false;
-}
 
 // ==================== PERSONA & SPEECH STYLE ====================
 
@@ -337,8 +358,18 @@ export const COMMANDS = {
   diskusage: process.env.CMD_DISKUSAGE || "diskusage",
   setSpawnChannel: process.env.CMD_SETSPAWNCHANNEL || "setspawnchannel",
   admincard: process.env.CMD_ADMINCARD || "admincard",
-  setNickname: process.env.CMD_SETNICKNAME || "setnickname", 
+  setNickname: process.env.CMD_SETNICKNAME || "setnickname",
+  usage: process.env.CMD_USAGE || "usage",
 };
+
+// Helper function - placed here after DEFAULT_SPAWN_CHANNEL_ID is declared
+export function isDeepContextChannel(channelId) {
+  if (!channelId) return false;
+  if (AI_CONTEXT_CHANNEL_IDS.includes(channelId)) return true;
+  if (DEFAULT_SPAWN_CHANNEL_ID && channelId === DEFAULT_SPAWN_CHANNEL_ID) return true;
+  if (NOTIFY_CHANNEL_ID && channelId === NOTIFY_CHANNEL_ID) return true;
+  return false;
+}
 
 // ==================== WEB SEARCH ====================
 export const TAVILY_API_KEY = process.env.TAVILY_API_KEY || "";
