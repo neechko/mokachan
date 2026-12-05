@@ -7,15 +7,21 @@ import {
   BOT_NAME,
   PREFIX,
   COMMANDS,
-  GEMINI_MODELS,
+  AI_ENDPOINT,
+  AI_MODELS,
+  AI_BACKGROUND_MODELS,
   CHANNEL_LOG_ENABLED,
   CHANNEL_LOG_RETAIN_COUNT,
+  ALLOW_MENTION_TRIGGER,
+  AUTO_CHIME_ENABLED,
+  MUSIC_ENABLED,
   validateConfig,
 } from "./src/config.js";
 
 import { commandMatches } from "./src/commandMatcher.js";
 import {
   initDB,
+  closeDB,
   logChannelMessage,
   trimChannelLog,
 } from "./src/database.js";
@@ -35,11 +41,26 @@ import { handleSetSpawnChannelCommand } from "./src/commands/setSpawnChannel.js"
 import { handleAdminCardCommand } from "./src/commands/adminCard.js";
 import { handleDiskUsageCommand } from "./src/commands/diskUsage.js";
 import { handleSetNicknameCommand } from "./src/commands/setNickname.js";
+import { handleUsageCommand } from "./src/commands/usage.js";
+import { handleTldrCommand } from "./src/commands/tldr.js";
+import {
+  handleFavoriteCommand,
+  handleTradeCommand,
+  handleTopCardCommand,
+} from "./src/commands/cardSocial.js";
+import {
+  handleQuoteCommand,
+  handleRoastCommand,
+  handleShipCommand,
+  handleSiapaCommand,
+  handleTopikCommand,
+} from "./src/commands/tongkrongan.js";
 
 import { maybeSpawnCharacter } from "./src/characterSpawn.js";
 import { recordPassiveMessage } from "./src/passiveLearning.js";
+import { maybeAutoChime } from "./src/autoChime.js";
+import { startReminderWorker, stopReminderWorker } from "./src/reminderWorker.js";
 import { runMaintenance } from "./src/maintenance.js";
-import { handleUsageCommand } from "./src/commands/usage.js";
 
 validateConfig();
 
@@ -54,18 +75,22 @@ process.on("uncaughtException", (error) => {
 });
 
 // ==================== DISCORD CLIENT ====================
-// GuildMembers is required for the server roster in serverContext.js.
-// The SERVER MEMBERS INTENT toggle must also be enabled in the
-// Discord Developer Portal, otherwise guild.members.fetch() will fail.
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-  ],
-});
+const intents = [
+  GatewayIntentBits.Guilds,
+  GatewayIntentBits.GuildMembers,
+  GatewayIntentBits.GuildMessages,
+  GatewayIntentBits.MessageContent,
+];
+
+if (MUSIC_ENABLED) {
+  intents.push(GatewayIntentBits.GuildVoiceStates);
+}
+
+const client = new Client({ intents });
+
+let musicHandlers = null;
+let musicReady = false;
 
 // ==================== CONNECTION DIAGNOSTICS ====================
 
@@ -99,9 +124,13 @@ client.on("shardResume", (shardId, replayedEvents) => {
 
 client.once("clientReady", async () => {
   console.log(`${BOT_NAME} is ready. Logged in as ${client.user.tag}`);
-  console.log(`AI fallback order: ${GEMINI_MODELS.join(" -> ")}`);
+  console.log(`AI endpoint: ${AI_ENDPOINT}`);
+  console.log(`AI primary fallback order: ${AI_MODELS.join(" -> ")}`);
+  console.log(`AI background models: ${AI_BACKGROUND_MODELS.join(" -> ")}`);
   console.log(`Prefix: ${PREFIX}`);
   console.log(`AI command: ${PREFIX}${COMMANDS.ai}`);
+  console.log(`Mention trigger: ${ALLOW_MENTION_TRIGGER ? "enabled" : "disabled"}`);
+  console.log(`Auto chime-in: ${AUTO_CHIME_ENABLED ? "enabled" : "disabled"}`);
   console.log(
     process.env.DATABASE_URL
       ? "Database: Neon PostgreSQL connected."
@@ -110,6 +139,22 @@ client.once("clientReady", async () => {
   console.log(
     `Channel transcript logging: ${CHANNEL_LOG_ENABLED ? "enabled" : "disabled"}`
   );
+
+  startReminderWorker(client);
+
+  if (MUSIC_ENABLED) {
+    try {
+      const { initMusicPlayer } = await import("./src/musicPlayer.js");
+      musicHandlers = await import("./src/commands/music.js");
+      await initMusicPlayer(client);
+      musicReady = true;
+    } catch (error) {
+      console.warn(
+        "Music player nonaktif (dependency musik belum terpasang / gagal init):",
+        error.message
+      );
+    }
+  }
 
   if (!NOTIFY_CHANNEL_ID) {
     console.warn("CHANNEL_ID is not set.");
@@ -199,8 +244,6 @@ client.once("clientReady", () => {
 });
 
 // ==================== CHANNEL TRANSCRIPT LOGGING ====================
-// Runs before the bot-author filter so the bot's own messages are also
-// stored. Retention trimming happens once per channel per process.
 
 const trimmedChannels = new Set();
 
@@ -233,12 +276,13 @@ function recordChannelHistory(msg) {
 // ==================== MESSAGE HANDLER ====================
 
 client.on("messageCreate", async (msg) => {
-  // Persist channel history first, including the bot's own replies.
   recordChannelHistory(msg);
 
   if (msg.author.bot) return;
 
   const content = msg.content.trim();
+  const hasAttachmentsOrRef =
+    (msg.attachments?.size || 0) > 0 || Boolean(msg.reference?.messageId);
 
   maybeSpawnCharacter(msg).catch((error) =>
     console.error("maybeSpawnCharacter error:", error.message)
@@ -249,6 +293,20 @@ client.on("messageCreate", async (msg) => {
   });
 
   try {
+    // ---- Direct @mention trigger (awal, tengah, maupun akhir kalimat) ----
+    if (ALLOW_MENTION_TRIGGER && client.user && msg.mentions?.users?.has(client.user.id)) {
+      const mentionGlobalRegex = new RegExp(`<@!?${client.user.id}>`, "g");
+      const prompt = content.replace(mentionGlobalRegex, "").replace(/\s+/g, " ").trim();
+      if (!prompt && !hasAttachmentsOrRef) {
+        await msg.reply(
+          "Iya, kenapa? Langsung tulis pesan atau kirim gambar/file setelah tag aku ya."
+        );
+        return;
+      }
+      await handleAiCommand(client, msg, prompt);
+      return;
+    }
+
     // ---- lyrics ----
     const lyricsCommand = `${PREFIX}${COMMANDS.lyrics}`;
     if (commandMatches(content, lyricsCommand)) {
@@ -261,12 +319,56 @@ client.on("messageCreate", async (msg) => {
     if (commandMatches(content, aiCommand)) {
       const prompt = content.slice(aiCommand.length).trim();
 
-      if (!prompt) {
-        await msg.reply(`Write a question after ${aiCommand}.`);
+      if (!prompt && !hasAttachmentsOrRef) {
+        await msg.reply(
+          `Tulis pertanyaan atau lampirkan gambar/file setelah ${aiCommand} ya.`
+        );
         return;
       }
 
       await handleAiCommand(client, msg, prompt);
+      return;
+    }
+
+    // ---- tldr ----
+    const tldrCommand = `${PREFIX}${COMMANDS.tldr}`;
+    if (commandMatches(content, tldrCommand)) {
+      const rawArgs = content.slice(tldrCommand.length).trim();
+      await handleTldrCommand(msg, rawArgs);
+      return;
+    }
+
+    // ---- tongkrongan features ----
+    const quoteCommand = `${PREFIX}${COMMANDS.quote || "quote"}`;
+    if (commandMatches(content, quoteCommand)) {
+      const rawArgs = content.slice(quoteCommand.length).trim();
+      await handleQuoteCommand(msg, rawArgs);
+      return;
+    }
+
+    const roastCommand = `${PREFIX}${COMMANDS.roast || "roast"}`;
+    if (commandMatches(content, roastCommand)) {
+      await handleRoastCommand(msg);
+      return;
+    }
+
+    const shipCommand = `${PREFIX}${COMMANDS.ship || "ship"}`;
+    if (commandMatches(content, shipCommand)) {
+      await handleShipCommand(msg);
+      return;
+    }
+
+    const siapaCommand = `${PREFIX}${COMMANDS.siapa || "siapa"}`;
+    if (commandMatches(content, siapaCommand)) {
+      const rawArgs = content.slice(siapaCommand.length).trim();
+      await handleSiapaCommand(msg, rawArgs);
+      return;
+    }
+
+    const topikCommand = `${PREFIX}${COMMANDS.topik || "topik"}`;
+    if (commandMatches(content, topikCommand)) {
+      const rawArgs = content.slice(topikCommand.length).trim();
+      await handleTopikCommand(msg, rawArgs);
       return;
     }
 
@@ -337,7 +439,31 @@ client.on("messageCreate", async (msg) => {
     // ---- koleksi ----
     const koleksiCommand = `${PREFIX}${COMMANDS.koleksi}`;
     if (commandMatches(content, koleksiCommand)) {
-      await handleKoleksiCommand(msg);
+      const rawArgs = content.slice(koleksiCommand.length).trim();
+      await handleKoleksiCommand(msg, rawArgs);
+      return;
+    }
+
+    // ---- favorite ----
+    const favoriteCommand = `${PREFIX}${COMMANDS.favorite}`;
+    if (commandMatches(content, favoriteCommand)) {
+      const rawArgs = content.slice(favoriteCommand.length).trim();
+      await handleFavoriteCommand(msg, rawArgs);
+      return;
+    }
+
+    // ---- trade ----
+    const tradeCommand = `${PREFIX}${COMMANDS.trade}`;
+    if (commandMatches(content, tradeCommand)) {
+      const rawArgs = content.slice(tradeCommand.length).trim();
+      await handleTradeCommand(msg, rawArgs);
+      return;
+    }
+
+    // ---- topcard ----
+    const topCardCommand = `${PREFIX}${COMMANDS.topcard}`;
+    if (commandMatches(content, topCardCommand)) {
+      await handleTopCardCommand(msg);
       return;
     }
 
@@ -358,7 +484,8 @@ client.on("messageCreate", async (msg) => {
     // ---- usage ----
     const usageCommand = `${PREFIX}${COMMANDS.usage}`;
     if (commandMatches(content, usageCommand)) {
-      await handleUsageCommand(msg);
+      const rawArgs = content.slice(usageCommand.length).trim();
+      await handleUsageCommand(msg, rawArgs);
       return;
     }
 
@@ -369,6 +496,43 @@ client.on("messageCreate", async (msg) => {
       await handleAdminCardCommand(msg, rawArgs);
       return;
     }
+
+    // ---- music commands ----
+    if (MUSIC_ENABLED) {
+      const musicCmdList = [
+        { key: "play", fn: (args) => musicHandlers.handlePlayCommand(client, msg, args) },
+        { key: "skip", fn: () => musicHandlers.handleSkipCommand(msg) },
+        { key: "stop", fn: () => musicHandlers.handleStopCommand(msg) },
+        { key: "pause", fn: () => musicHandlers.handlePauseCommand(msg) },
+        { key: "resume", fn: () => musicHandlers.handleResumeCommand(msg) },
+        { key: "queue", fn: () => musicHandlers.handleQueueCommand(msg) },
+        { key: "np", fn: () => musicHandlers.handleNowPlayingCommand(msg) },
+        { key: "volume", fn: (args) => musicHandlers.handleVolumeCommand(msg, args) },
+        { key: "loop", fn: (args) => musicHandlers.handleLoopCommand(msg, args) },
+        { key: "shuffle", fn: () => musicHandlers.handleShuffleCommand(msg) },
+        { key: "leave", fn: () => musicHandlers.handleLeaveCommand(msg) },
+      ];
+
+      for (const item of musicCmdList) {
+        const fullCmd = `${PREFIX}${COMMANDS[item.key]}`;
+        if (commandMatches(content, fullCmd)) {
+          if (!musicReady || !musicHandlers) {
+            await msg.reply(
+              "Fitur musik belum aktif karena library audio (`discord-player`, `@discord-player/extractor`, `discord-player-youtubei`, `youtube-dl-exec`) belum terpasang."
+            );
+            return;
+          }
+          const rawArgs = content.slice(fullCmd.length).trim();
+          await item.fn(rawArgs);
+          return;
+        }
+      }
+    }
+
+    // ---- Organic auto chime-in (hanya jika pesan bukan command) ----
+    maybeAutoChime(client, msg).catch((error) => {
+      console.error("maybeAutoChime error:", error.message);
+    });
   } catch (error) {
     console.error(`Command "${content}" failed:`, error);
 
@@ -377,6 +541,23 @@ client.on("messageCreate", async (msg) => {
       .catch(() => {});
   }
 });
+
+// ==================== GRACEFUL SHUTDOWN ====================
+
+async function shutdown(signal) {
+  console.log(`\nReceived ${signal}. Shutting down ${BOT_NAME}...`);
+  try {
+    stopReminderWorker();
+    client.destroy();
+    await closeDB();
+  } catch (error) {
+    console.error("Error during shutdown:", error.message);
+  }
+  process.exit(0);
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 // ==================== START ====================
 

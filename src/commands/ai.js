@@ -1,19 +1,20 @@
 import { BOT_NAME, MAX_OUTPUT_CHARS, calculateTokenCost } from "../config.js";
 import { saveHistory, logChannelMessage, logTokenUsage } from "../database.js";
-import { callGemini } from "../gemini.js";
+import { callAi } from "../aiClient.js";
 import {
   buildCompanionMessages,
   updateCompanionAfterReply,
   findNameMentionedUsers,
+  sanitizeRepetitiveEnding,
 } from "../companion.js";
 import {
   buildServerRosterContext,
   buildChannelContext,
 } from "../serverContext.js";
+import { extractMessageAttachments } from "../attachmentReader.js";
 import { formatForDiscord, splitForDiscord } from "../discordFormat.js";
 import { traceAiCall } from "../debugTrace.js";
 
-// Discord rejects messages over 2000 characters.
 const DISCORD_HARD_LIMIT = 2000;
 
 function inspectContext(sysPrompt) {
@@ -25,6 +26,7 @@ function inspectContext(sysPrompt) {
     hasRoster: sysPrompt.includes("[SERVER ROSTER - AUTHORITATIVE]"),
     rosterUnavailable: sysPrompt.includes("[SERVER ROSTER - UNAVAILABLE]"),
     hasTranscript: sysPrompt.includes("[CHANNEL TRANSCRIPT"),
+    hasRepliedContext: sysPrompt.includes("[REPLIED-TO MESSAGE]"),
     hasOpeningBlock: sysPrompt.includes("[OPENINGS YOU ALREADY USED"),
   };
 }
@@ -51,33 +53,78 @@ function parseStyleSnapshot(raw) {
   }
 }
 
-export async function handleAiCommand(client, msg, prompt) {
-  const explicitMentions = [...msg.mentions.users.values()].filter(
-    (u) => u.id !== msg.author.id && u.id !== client.user.id
-  );
+export async function handleAiCommand(client, msg, prompt = "") {
+  const rawPrompt = String(prompt || "").trim();
+
+  const [rosterContext, channelContext, attachments] = await Promise.all([
+    buildServerRosterContext(msg),
+    buildChannelContext(msg),
+    extractMessageAttachments(msg),
+  ]);
+
+  const hasImages = attachments.imageUrls.length > 0;
+  const hasAttachments = hasImages || attachments.textBlocks.length > 0;
+
+  if (!rawPrompt && !hasAttachments) {
+    return msg.reply("Tulis pertanyaan atau lampirkan gambar/file dulu ya.");
+  }
+
+  const effectivePrompt =
+    rawPrompt ||
+    (hasImages
+      ? "Tolong lihat dan jelaskan gambar yang aku lampirkan ini."
+      : "Tolong baca dan jelaskan isi file yang aku lampirkan ini.");
+
+  const fullPromptForAi =
+    attachments.textBlocks.length > 0
+      ? `${effectivePrompt}\n\n${attachments.textBlocks.join("\n\n")}`
+      : effectivePrompt;
+
+  const historyPrompt =
+    attachments.textBlocks.length > 0
+      ? `${effectivePrompt} [melampirkan ${attachments.textBlocks.length} file]`
+      : hasImages
+      ? `${effectivePrompt} [melampirkan ${attachments.imageUrls.length} gambar]`
+      : effectivePrompt;
+
+  const explicitMap = new Map();
+
+  for (const u of msg.mentions.users.values()) {
+    if (u.id !== msg.author.id && u.id !== client.user.id) {
+      explicitMap.set(u.id, u);
+    }
+  }
+
+  const repliedUser = msg.mentions?.repliedUser;
+  if (
+    repliedUser &&
+    !repliedUser.bot &&
+    repliedUser.id !== msg.author.id &&
+    repliedUser.id !== client.user.id
+  ) {
+    explicitMap.set(repliedUser.id, repliedUser);
+  }
+
+  const explicitMentions = [...explicitMap.values()];
 
   const nameMentioned = await findNameMentionedUsers(
     msg,
-    prompt,
+    effectivePrompt,
     new Set([msg.author.id, client.user.id, ...explicitMentions.map((u) => u.id)])
   );
 
   const mentionedUsers = [...explicitMentions, ...nameMentioned];
 
-  // Roster + transcript are independent; fetch them concurrently.
-  const [rosterContext, channelContext] = await Promise.all([
-    buildServerRosterContext(msg),
-    buildChannelContext(msg),
-  ]);
-
   const { messages, state, register, languageRule } =
     await buildCompanionMessages(
       msg.author.id,
-      prompt,
+      fullPromptForAi,
       mentionedUsers,
       channelContext,
       rosterContext,
-      msg
+      msg,
+      "",
+      hasImages
     );
 
   const sysPrompt = messages[0]?.content || "";
@@ -86,8 +133,11 @@ export async function handleAiCommand(client, msg, prompt) {
     userId: msg.author.id,
     channelId: msg.channel.id,
     guildId: msg.guild?.id || null,
-    prompt,
+    prompt: effectivePrompt,
+    imageCount: attachments.imageUrls.length,
+    textFileCount: attachments.textBlocks.length,
     register: register?.key || null,
+    temperature: register?.temperature ?? null,
     language: languageRule || null,
     relationshipLevel: state?.relationship_xp ?? null,
     interactionCount: state?.interaction_count ?? null,
@@ -99,7 +149,15 @@ export async function handleAiCommand(client, msg, prompt) {
 
   const thinkingMessage = await msg.reply(`${BOT_NAME} is thinking...`);
 
-  const aiResponse = await callGemini(messages);
+  const aiResponse = await callAi(messages, {
+    temperature: register?.temperature,
+    images: attachments.imageUrls,
+    toolContext: {
+      userId: msg.author.id,
+      channelId: msg.channel.id,
+      guildId: msg.guild?.id || null,
+    },
+  });
 
   if (!aiResponse) {
     await traceAiCall({ ...traceBase, outcome: "provider_failed" });
@@ -117,13 +175,12 @@ export async function handleAiCommand(client, msg, prompt) {
     );
   }
 
-  // Deterministic formatting: tables become lists, headings become bold.
-  const cleaned = formatForDiscord(result);
-  
-  // Simple newline header (no model badge).
-  const header = `\n`;
+  const cleaned = sanitizeRepetitiveEnding(
+    msg.author.id,
+    formatForDiscord(result)
+  );
 
-  const budget = Math.min(MAX_OUTPUT_CHARS, DISCORD_HARD_LIMIT) - header.length;
+  const budget = Math.min(MAX_OUTPUT_CHARS, DISCORD_HARD_LIMIT);
   const chunks = splitForDiscord(cleaned, budget);
 
   await traceAiCall({
@@ -146,16 +203,15 @@ export async function handleAiCommand(client, msg, prompt) {
     );
   }
 
-  const sent = await thinkingMessage.edit(header + chunks[0]);
+  const sent = await thinkingMessage.edit(chunks[0]).catch(() =>
+    msg.channel.send(chunks[0])
+  );
 
   const sentMessages = [sent];
   for (let i = 1; i < chunks.length; i++) {
     sentMessages.push(await msg.channel.send(chunks[i]));
   }
 
-  // Persist the bot's own replies so the channel transcript stays complete.
-  // Store the chunk text, not m.content, so the model header does not
-  // accumulate in the transcript and eat the context budget.
   for (let i = 0; i < sentMessages.length; i++) {
     logChannelMessage({
       guildId: msg.guild?.id || null,
@@ -170,7 +226,6 @@ export async function handleAiCommand(client, msg, prompt) {
     }).catch(() => {});
   }
 
-  // Log token usage with user context.
   if (aiResponse.usage) {
     const costUsd = calculateTokenCost(
       model,
@@ -190,8 +245,8 @@ export async function handleAiCommand(client, msg, prompt) {
   }
 
   try {
-    await saveHistory(msg.author.id, prompt, cleaned, model);
-    await updateCompanionAfterReply(msg.author.id, state, prompt, cleaned);
+    await saveHistory(msg.author.id, historyPrompt, cleaned, model);
+    await updateCompanionAfterReply(msg.author.id, state, historyPrompt, cleaned);
   } catch (error) {
     console.error(
       "Failed to save history/companion data (reply was sent):",

@@ -1,10 +1,11 @@
 import { EmbedBuilder } from "discord.js";
-import { BOT_NAME, OWNER_ID } from "../config.js";
+import { BOT_NAME, OWNER_ID, PREFIX, COMMANDS } from "../config.js";
 import {
   getTodayTokenUsage,
   getTokenUsageStats,
   getTokenUsageByModel,
   getTopTokenUsers,
+  pruneTokenUsage,
 } from "../database.js";
 
 // PostgreSQL returns NUMERIC as string to avoid precision loss.
@@ -22,14 +23,20 @@ function formatCost(costUsd) {
   return `$${num.toFixed(4)}`;
 }
 
-export async function handleUsageCommand(msg) {
+export async function handleUsageCommand(msg, rawArgs = null) {
   // Owner-only kalau OWNER_ID diset
   if (OWNER_ID && msg.author.id !== OWNER_ID) {
     return msg.reply("Command ini hanya untuk owner bot.");
   }
 
-  const args = msg.content.slice(msg.content.indexOf(" ") + 1).trim().split(/\s+/);
+  const argText =
+    typeof rawArgs === "string"
+      ? rawArgs.trim()
+      : msg.content.trim().split(/\s+/).slice(1).join(" ");
+
+  const args = argText ? argText.split(/\s+/) : [];
   const subcommand = args[0]?.toLowerCase() || "today";
+  const usageCmd = `${PREFIX}${COMMANDS.usage}`;
 
   if (subcommand === "today") {
     const today = await getTodayTokenUsage(null);
@@ -64,7 +71,7 @@ export async function handleUsageCommand(msg) {
           inline: true,
         }
       )
-      .setFooter({ text: "Use `musage week` or `musage month` for more" })
+      .setFooter({ text: `Use \`${usageCmd} week\` or \`${usageCmd} month\` for more` })
       .setTimestamp();
 
     return msg.reply({ embeds: [embed] });
@@ -121,7 +128,7 @@ export async function handleUsageCommand(msg) {
     return msg.reply({ embeds: [embed] });
   }
 
-  if (subcommand === "users" && OWNER_ID === msg.author.id) {
+  if (subcommand === "users") {
     const topUsers = await getTopTokenUsers(7, 10);
 
     const userList = topUsers
@@ -140,17 +147,17 @@ export async function handleUsageCommand(msg) {
     return msg.reply({ embeds: [embed] });
   }
 
-  if (subcommand === "prune" && OWNER_ID === msg.author.id) {
+  if (subcommand === "prune") {
     const deleted = await pruneTokenUsage(30);
     return msg.reply(`Pruned ${deleted} old token usage records (>30 days).`);
   }
 
   return msg.reply(
-    "Usage: `musage [today|week|month|users|prune]`\n" +
-    "- `today` — today's usage\n" +
-    "- `week` — last 7 days breakdown\n" +
-    "- `month` — last 30 days breakdown\n" +
-    "- `users` — top 10 users (owner only)\n" +
-    "- `prune` — delete records older than 30 days (owner only)"
+    `Usage: \`${usageCmd} [today|week|month|users|prune]\`\n` +
+      "- `today` — today's usage\n" +
+      "- `week` — last 7 days breakdown\n" +
+      "- `month` — last 30 days breakdown\n" +
+      "- `users` — top 10 users (owner only)\n" +
+      "- `prune` — delete records older than 30 days (owner only)"
   );
 }

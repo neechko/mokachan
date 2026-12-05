@@ -1,18 +1,15 @@
-// ==================== COMPANION MEMORY ====================
+// ==================== COMPANION MEMORY & EMOTION ORCHESTRATOR ====================
 // Prompt assembly order:
-//   1. Character + language + register + humanisation rules
+//   1. Character + strict pronoun anchor + dynamic emotional state + anti-repetition
 //   2. Style mirroring (user, then server)
 //   3. Hard output constraints
-//   4. Grounding data: roster, transcript, memory
-//   5. One last turn
+//   4. Grounding data: roster, transcript, multi-hop reply chain, memory
+//   5. Multi-turn recent history
 //   6. The new prompt
-//
-// Character and style come first because they determine the shape of the
-// answer. Format constraints come after so they act as a filter on that
-// shape rather than dictating a structured report for every message.
 
 import {
   BOT_NAME,
+  HISTORY_COUNT,
   TRIM_CHARS,
   SUMMARY_EVERY_N_TURNS,
   MAX_FACTS,
@@ -20,6 +17,7 @@ import {
   STYLE_REFRESH_EVERY,
   STYLE_SAMPLE_LIMIT,
   OPENING_MEMORY_SIZE,
+  AI_BACKGROUND_MODELS,
 } from "./config.js";
 
 import {
@@ -37,7 +35,7 @@ import {
   getChannelLog,
 } from "./database.js";
 
-import { callGemini } from "./gemini.js";
+import { callAi } from "./aiClient.js";
 
 import {
   getRelationshipProfile,
@@ -45,7 +43,15 @@ import {
   formatRelationshipForDisplay,
 } from "./relationship.js";
 
-import { buildPersonaBlock, detectRegister } from "./persona.js";
+import {
+  buildPersonaBlock,
+  detectRegister,
+  analyzeAndUpdateMood,
+  buildAntiRepetitionBlock,
+  recordResponsePatterns,
+  sanitizeRepetitiveEnding,
+  resetUserMood,
+} from "./persona.js";
 
 import {
   analyzeSpeechStyle,
@@ -55,10 +61,16 @@ import {
   formatLanguageRule,
 } from "./speechStyle.js";
 
-// Recent reply openings per user, used to suppress repetitive starts.
+export { sanitizeRepetitiveEnding };
+
 const recentOpenings = new Map();
 
+const BLIND_REPLY_PATTERN =
+  /(nggak|ngga|nga|tidak|ga)\s+bisa\s+(liat|lihat|baca)\s+(gambar|foto|image)|cuma\s+teks\s+doang/i;
+
 function rememberOpening(userId, text) {
+  if (BLIND_REPLY_PATTERN.test(String(text || ""))) return;
+
   const firstWords = String(text || "")
     .trim()
     .split(/\s+/)
@@ -103,9 +115,6 @@ function safeParseStyle(raw) {
   }
 }
 
-// NOTE: these backslashes are load-bearing. If this file is ever copied
-// through a Markdown renderer, run scripts/verify-context.mjs before
-// starting the bot.
 export function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -114,6 +123,72 @@ export function nameMatchesPrompt(name, promptText) {
   if (!name || name.length < 3) return false;
   const re = new RegExp(`\\b${escapeRegex(name)}\\b`, "i");
   return re.test(promptText);
+}
+
+async function buildRepliedMessageContext(msg, explicitContext = "") {
+  if (explicitContext) return explicitContext;
+  if (!msg?.reference?.messageId || typeof msg.fetchReference !== "function") {
+    return "";
+  }
+
+  try {
+    const chain = [];
+    let currentMsg = msg;
+    const MAX_HOPS = 3;
+
+    for (let hop = 0; hop < MAX_HOPS; hop++) {
+      if (!currentMsg?.reference?.messageId || typeof currentMsg.fetchReference !== "function") {
+        break;
+      }
+      const refMsg = await currentMsg.fetchReference().catch(() => null);
+      if (!refMsg) break;
+
+      const refAuthor =
+        refMsg.author?.id === msg.client?.user?.id
+          ? `${BOT_NAME} (you)`
+          : refMsg.member?.displayName || refMsg.author?.username || "Unknown";
+
+      const textBody =
+        refMsg.content?.trim() ||
+        refMsg.embeds?.[0]?.description?.trim() ||
+        refMsg.embeds?.[0]?.title?.trim() ||
+        "";
+
+      const cleanContent = textBody
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, TRIM_CHARS);
+
+      const extras = [];
+      if (refMsg.attachments?.size > 0) {
+        extras.push(`attached ${refMsg.attachments.size} file(s)`);
+      }
+      if (refMsg.embeds?.length > 0 && !refMsg.content?.trim()) {
+        extras.push("embed");
+      }
+      if (refMsg.stickers?.size > 0) {
+        const stickerNames = [...refMsg.stickers.values()].map((s) => s.name).join(", ");
+        extras.push(`sticker: ${stickerNames}`);
+      }
+
+      const extraNote = extras.length ? ` [${extras.join(", ")}]` : "";
+      if (cleanContent || extraNote) {
+        chain.unshift(`- ${refAuthor}: "${cleanContent}${extraNote}"`);
+      }
+
+      currentMsg = refMsg;
+    }
+
+    if (!chain.length) return "";
+
+    return `
+
+[REPLY THREAD CONTEXT - OLDEST TO DIRECTLY REPLIED MESSAGE]
+The user is replying directly to the bottom message in this thread:
+${chain.join("\n")}`;
+  } catch {
+    return "";
+  }
 }
 
 async function buildMentionedMembersContext(mentionedUsers) {
@@ -196,7 +271,6 @@ export async function findNameMentionedUsers(msg, promptText, excludeIds = new S
 
 export { buildChannelContext as buildRecentChannelContext } from "./serverContext.js";
 
-// Collect real message samples for one user, then analyse them.
 async function refreshUserStyle(userId, msg) {
   const samples = [];
 
@@ -236,16 +310,34 @@ export async function buildCompanionMessages(
   mentionedUsers = [],
   channelContext = "",
   rosterContext = "",
-  msg = null
+  msg = null,
+  repliedContext = "",
+  hasImages = false
 ) {
-  const state = await getOrCreateCompanion(userId);
+  const [state, recentHistory, mentionedContext, repliedBlock] =
+    await Promise.all([
+      getOrCreateCompanion(userId),
+      getRecentHistory(userId, HISTORY_COUNT).catch(() => []),
+      buildMentionedMembersContext(
+        mentionedUsers.filter((u) => u.id !== userId)
+      ),
+      buildRepliedMessageContext(msg, repliedContext),
+    ]);
+
   const facts = safeParseFacts(state.facts);
   const relationship = getRelationshipProfile(state);
-  const register = detectRegister(prompt, relationship.level);
+  const baseRegister = detectRegister(prompt, relationship.level);
+  const moodContext = analyzeAndUpdateMood(userId, prompt, relationship.level);
+  const antiRepetitionText = buildAntiRepetitionBlock(userId);
 
-  const mentionedContext = await buildMentionedMembersContext(
-    mentionedUsers.filter((u) => u.id !== userId)
+  const effectiveTemperature = Math.min(
+    1.0,
+    Math.max(0.2, (baseRegister.temperature ?? 0.8) + (moodContext.tempOffset || 0))
   );
+  const register = {
+    ...baseRegister,
+    temperature: effectiveTemperature,
+  };
 
   let userStyleBlock = "";
   let serverStyleBlock = "";
@@ -278,7 +370,6 @@ export async function buildCompanionMessages(
     }
   }
 
-  // Language is resolved even when style mirroring is off or the user is new.
   const languageRule = buildLanguageRule(
     prompt,
     userStyleProfile,
@@ -288,7 +379,9 @@ export async function buildCompanionMessages(
   const personaBlock = buildPersonaBlock(
     register,
     relationship,
-    formatLanguageRule(languageRule)
+    formatLanguageRule(languageRule),
+    moodContext,
+    antiRepetitionText
   );
 
   const languageLabel =
@@ -306,6 +399,22 @@ export async function buildCompanionMessages(
     day: "numeric",
   });
 
+  const sanitizedChannelContext = hasImages
+    ? String(channelContext || "")
+        .split("\n")
+        .filter((line) => !BLIND_REPLY_PATTERN.test(line))
+        .join("\n")
+    : channelContext;
+
+  const visionOverrideBlock = hasImages
+    ? `
+
+[VISION MODE - ACTIVE]
+You have full multimodal vision enabled right now and CAN see the image(s) attached to this turn (including user avatars or embed images).
+- Look directly at the attached image(s) and give a specific, perceptive answer based on what is actually visible.
+- NEVER claim you cannot see images, NEVER say you only read text, and NEVER ask the user to type a caption instead.`
+    : "";
+
   const systemContent = `
 ${personaBlock}
 ${userStyleBlock}
@@ -315,8 +424,8 @@ ${serverStyleBlock}
 Discord cannot render Markdown tables or headings.
 - Never output a Markdown table. No pipe rows, no |---| dividers.
   If data is genuinely tabular, use a nested list:
-  - **Row name**
-    - Column: value
+- **Row name**
+  - Column: value
 - Never use #, ##, or ###. Use a **bold label** on its own line.
 - Never use --- or *** horizontal rules.
 - Fenced code blocks only for actual code.
@@ -327,21 +436,21 @@ registers, write plain prose with no list at all.
 [GROUNDING]
 - The SERVER ROSTER is the only authority on who is in this server. If a
   name is absent, they are not a member. Never invent one.
-- The CHANNEL TRANSCRIPT is the only authority on what was said here.
-  Attribute statements only to names present in it. Lines marked
-  "${BOT_NAME} (you)" are your own past messages.
+- The CHANNEL TRANSCRIPT and REPLY THREAD CONTEXT are the authorities on
+  what was said here. Attribute statements only to names present in them.
+  Lines marked "${BOT_NAME} (you)" are your own past messages.
 - If a block is missing or marked UNAVAILABLE, say you cannot see it.
 - If you do not know a fact, say so plainly. Never fabricate.
 
 [TIME]
 Today is ${currentDate}, year ${today.getFullYear()}.
 
-[WEB SEARCH]
-Call search_web only for current events, live values, schedules, or facts
-you do not reliably know. Not for chat, not for settled knowledge.
+[TOOLS & WEB ACCESS]
+- search_web: Call only for current events, live values, schedules, or facts you do not reliably know. Not for chat or settled knowledge.
+- read_url: Call when the user shares a specific URL/link (article, docs, GitHub file) and asks about its contents.
+- set_reminder: Call when the user asks you to remind them about something after a specific duration (convert hours/days into minutes).
 Present findings in your own voice as prose or a short list, never a table.
-If the user repeats a question you already answered here, do not search
-again unless they ask for fresh data or add new specifics.
+If the user repeats a question you already answered here, do not call search_web or read_url again unless they ask for fresh data.
 
 [MEMORY OF THIS USER - PRIVATE]
 ${state.nickname ? `You call them "${state.nickname}".` : ""}
@@ -351,21 +460,44 @@ ${state.summary || "(none yet)"}
 Things you remember about them:
 ${facts.length ? facts.map((f) => `- ${f}`).join("\n") : "(none yet)"}
 ${mentionedContext}
+${repliedBlock}
 ${rosterContext}
-${channelContext}
+${sanitizedChannelContext}
 ${openingBlock(userId)}
+${visionOverrideBlock}
 
 [BEFORE YOU ANSWER]
-Register is ${register.key}. ${register.length}
+Register is ${register.key} (mood: ${moodContext.key}). ${register.length}
 Language: ${languageLabel}.
-Sound like ${BOT_NAME}, not like a help desk. No table, no heading, no
-restating the question, no closing summary. Do not end with a question
-unless you actually need one.
+Keep your self-pronoun strictly "aku" and address the user as "kamu". Do not
+start or end with 'wkwkwk'. No table, no heading, no restating the question,
+no closing summary.
 `.trim();
 
   const messages = [{ role: "system", content: systemContent }];
 
-  if (state.last_prompt && state.last_response) {
+  const orderedHistory = [...recentHistory]
+    .reverse()
+    .filter((turn) => !BLIND_REPLY_PATTERN.test(String(turn.response || "")));
+
+  if (orderedHistory.length > 0) {
+    for (const turn of orderedHistory) {
+      if (turn.prompt && turn.response) {
+        messages.push({
+          role: "user",
+          content: String(turn.prompt).slice(-TRIM_CHARS),
+        });
+        messages.push({
+          role: "assistant",
+          content: String(turn.response).slice(-TRIM_CHARS),
+        });
+      }
+    }
+  } else if (
+    state.last_prompt &&
+    state.last_response &&
+    !BLIND_REPLY_PATTERN.test(String(state.last_response))
+  ) {
     messages.push({
       role: "user",
       content: state.last_prompt.slice(-TRIM_CHARS),
@@ -378,7 +510,7 @@ unless you actually need one.
 
   messages.push({ role: "user", content: prompt });
 
-  return { messages, state, register, languageRule };
+  return { messages, state, register, languageRule, moodContext };
 }
 
 async function regenerateSummary(state, prompt, reply) {
@@ -416,7 +548,11 @@ ${BOT_NAME}: ${reply}
     },
   ];
 
-  const outcome = await callGemini(summarizerMessages, { useTools: false });
+  const outcome = await callAi(summarizerMessages, {
+    models: AI_BACKGROUND_MODELS,
+    useTools: false,
+    temperature: 0.3,
+  });
   if (!outcome) return null;
 
   try {
@@ -440,6 +576,7 @@ ${BOT_NAME}: ${reply}
 
 export async function updateCompanionAfterReply(userId, state, prompt, reply) {
   rememberOpening(userId, reply);
+  recordResponsePatterns(userId, reply);
 
   const gain = calculateRelationshipGain(state, prompt, reply, {
     source: "command",
@@ -530,4 +667,5 @@ export async function resetCompanionMemory(userId) {
   await resetCompanion(userId);
   await clearPassiveBuffer(userId);
   recentOpenings.delete(userId);
+  resetUserMood(userId);
 }

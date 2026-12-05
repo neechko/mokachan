@@ -13,6 +13,7 @@ test_token.js
 log.txt
 all fitur.txt
 *backup
+shareable
 
 # ---- Disabled / private modules ----
 music.js

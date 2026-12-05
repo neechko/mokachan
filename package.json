@@ -4,6 +4,7 @@
   "main": "index.js",
   "type": "module",
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "axios": "^1.12.2",
     "better-sqlite3": "^13.2.0",
     "discord.js": "^14.22.1",

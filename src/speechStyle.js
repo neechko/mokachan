@@ -5,11 +5,6 @@
 // message length, casing, punctuation density, particles, laughter form,
 // slang, emoji rate, and language mix. Converted into concrete prompt
 // instructions rather than a vague "match their vibe".
-//
-// Two bounds are enforced:
-//   1. Noise (mentions, URLs, code) is stripped before measuring, so
-//      statistics reflect speech rather than Discord markup.
-//   2. Toxicity is never adopted, regardless of what appears in samples.
 
 import { STYLE_SAMPLE_LIMIT } from "./config.js";
 
@@ -40,11 +35,15 @@ const CASUAL_PARTICLES = [
   "gitu","gini","emang","emg","kayak","kyk","udah","udh","nggak","ngga","gak",
   "ga","gk","ya","yah","weh","wkwk","bjir","anjir","anjay","sabi","mager",
   "gabut","baper","kepo","gercep","mantul","receh","relate","parah","gila",
+  "anj","njir","njay","jir","cok","cuk","bgst","bangsat","anjing","anjg",
+  "gblk","goblok","tolol","bego","asu","kampret","buset","gokil","kocak",
+  "nyet","cuy","bre","ges","guys","dah","lah","kah","mah",
 ];
 
 const EN_CASUAL = [
   "gonna","wanna","kinda","sorta","yeah","yep","yup","nah","lol","lmao","bro",
   "dude","tbh","ngl","idk","imo","fr","lowkey","highkey","vibe","vibes","chill",
+  "fuck","fucking","shit","bs","bullshit","damn","hell","ass","wtf","af","bruh",
 ];
 
 // Single words only. tokenize() splits on whitespace, so multi-word
@@ -63,12 +62,6 @@ const FORMAL_PHRASES = [
 const CASUAL_PRONOUNS = ["gue","gw","aq","aku","lu","lo","ente","kamu"];
 const FORMAL_PRONOUNS = ["saya","anda","kami"];
 
-// Never mirrored, even if present in samples.
-const BLOCKED_TERMS = [
-  "anjing","babi","bangsat","kontol","memek","tolol","goblok","idiot","stupid",
-  "fuck","shit","bitch","cunt","nigger","faggot","retard",
-];
-
 // -------------------- patterns --------------------
 
 const EMOJI_RE =
@@ -81,7 +74,6 @@ const INLINE_CODE_RE = /`[^`]*`/g;
 const URL_RE = /https?:\/\/\S+/gi;
 
 // Covers Indonesian wk/kw forms and English ha/he/hi reduplication.
-// Only used with String.match(), which is stateless for global regexes.
 const LAUGHTER_RE =
   /\b((?:wk)+[wk]*|(?:kw){2,}[kw]*|(?:ha){2,}h?|(?:he){2,}h?|(?:hi){2,}h?|(?:xi){2,}x?|lol|lmao|lmfao|rofl)\b/gi;
 
@@ -171,7 +163,7 @@ export function analyzeSpeechStyle(rawSamples) {
 
     exclamations += (sample.match(/!/g) || []).length;
     questions += (sample.match(/\?/g) || []).length;
-    ellipses += (sample.match(/\.{3,}|…/g) || []).length;
+    ellipses += (sample.match(/\.{3,}|\u2026/g) || []).length;
 
     emojiCount += (sample.match(EMOJI_RE) || []).length;
     emojiCount += (sample.match(CUSTOM_EMOJI_RE) || []).length;
@@ -195,8 +187,6 @@ export function analyzeSpeechStyle(rawSamples) {
 
     const laughs = sample.match(LAUGHTER_RE) || [];
     for (const l of laughs) {
-      // Preserve the exact form. "wkwk", "wkwkwk", and "wkwkwkwk" are
-      // distinct habits and should be mirrored distinctly.
       const key = l.toLowerCase().slice(0, 12);
       laughterCounts.set(key, (laughterCounts.get(key) || 0) + 1);
     }
@@ -249,10 +239,8 @@ export function analyzeSpeechStyle(rawSamples) {
     punctuation,
     emojiPerMessage: Number(emojiPerMessage.toFixed(2)),
     formality,
-    particles: topEntries(particleCounts, 6).filter(
-      (t) => !BLOCKED_TERMS.includes(t)
-    ),
-    slang: topEntries(slangCounts, 5).filter((t) => !BLOCKED_TERMS.includes(t)),
+    particles: topEntries(particleCounts, 6),
+    slang: topEntries(slangCounts, 5),
     laughter: topEntries(laughterCounts, 3),
     pronouns: casualPronouns.slice(0, 2),
     formalPronouns: formalPronounsUsed.slice(0, 2),
@@ -312,7 +300,7 @@ export function formatStyleForPrompt(profile, label = "this user") {
 
   if (profile.particles.length) {
     lines.push(
-      `- Their casual particles: ${profile.particles.join(", ")}. Use these naturally, do not force all of them into one reply.`
+      `- Their casual particles & slang: ${profile.particles.join(", ")}. Use these naturally when fitting, do not force all of them into one reply.`
     );
   }
 
@@ -346,9 +334,10 @@ code stripped out. This describes surface style only. Match it so you sound
 like you belong in this conversation.
 ${lines.join("\n")}
 
-Hard limits on mirroring: never adopt insults, slurs, hostility, or crude
-language even if it appears in their messages. Never copy private details
-into a different conversation. Style only, not content.`;
+Mirroring notes: this is a private server among close friends, so casual
+swearing, slang, and playful roasting in their style are completely fine
+when the vibe calls for it. Keep private details strictly within that
+person's context — mirror surface style, not private secrets.`;
 }
 
 export function formatServerVibeForPrompt(profile) {
@@ -373,9 +362,6 @@ an outside assistant, while still keeping your own character.`;
 
 // -------------------- language resolution --------------------
 
-// Per-message detection. Works even for a brand-new user with no stored
-// style profile, which is where an earlier version silently defaulted
-// to English.
 export function detectPromptLanguage(text) {
   const tokens = tokenize(stripNoise(text));
 
@@ -392,8 +378,6 @@ export function detectPromptLanguage(text) {
   return "mixed";
 }
 
-// Fallback chain: current message -> user's usual style -> channel's usual
-// language -> explicit neutral instruction. Never silently English.
 export function buildLanguageRule(prompt, userStyle, guildStyle) {
   const fromPrompt = detectPromptLanguage(prompt);
 
@@ -412,7 +396,7 @@ export function buildLanguageRule(prompt, userStyle, guildStyle) {
 export function formatLanguageRule(rule) {
   if (rule.code === "id") {
     return `Reply in Indonesian (bahasa Indonesia), determined from ${rule.source}.
-Use natural everyday Indonesian, not translated-sounding formal Indonesian.
+Use natural everyday tongkrongan Indonesian, not translated-sounding formal Indonesian.
 Keep technical terms in English where that is normal usage: deploy, error,
 commit, pooler, intent. Do not translate identifiers or code.
 This rule overrides the fact that these instructions are written in English.`;

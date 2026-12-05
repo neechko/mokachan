@@ -1,28 +1,43 @@
 import discordjs from "discord.js";
 const { EmbedBuilder } = discordjs;
-import { BOT_NAME } from "../config.js";
+import {
+  BOT_NAME,
+  PREFIX,
+  COMMANDS,
+  CHARACTER_SPAWN_TIMEOUT_MS,
+} from "../config.js";
 import { claimActiveCharacter } from "../database.js";
 import { RARITY_LABEL } from "../rarity.js";
 import { getSpawnChannelId } from "../characterSpawn.js";
 
+function isValidImageUrl(url) {
+  return typeof url === "string" && /^https?:\/\/\S+/i.test(url.trim());
+}
+
 export async function handleClaimCommand(msg) {
-  // IMPORTANT: the active spawn is stored under the OFFICIAL channel
-  // key (set via `msetspawnchannel`), not the channel the command was
-  // typed in -- consistent with characterSpawn.js, which now tracks
-  // activity from any channel but always spawns into the official one.
   const spawnChannelId = await getSpawnChannelId();
 
   if (!spawnChannelId) {
     return msg.reply(
-      "No spawn channel has been configured yet (`msetspawnchannel`)."
+      `Channel spawn belum diatur admin (\`${PREFIX}${COMMANDS.setSpawnChannel}\`).`
     );
   }
 
-  const spawn = await claimActiveCharacter(spawnChannelId, msg.author.id);
+  const spawn = await claimActiveCharacter(
+    spawnChannelId,
+    msg.author.id,
+    CHARACTER_SPAWN_TIMEOUT_MS
+  );
 
   if (!spawn) {
     return msg.reply(
-      "No character is currently active. Wait for the next spawn."
+      "Lagi nggak ada karakter yang spawn. Tunggu kemunculan berikutnya ya!"
+    );
+  }
+
+  if (spawn.expired) {
+    return msg.reply(
+      `Yah telat, **${spawn.name}** barusan kabur karena kelamaan nggak diklaim!`
     );
   }
 
@@ -31,13 +46,18 @@ export async function handleClaimCommand(msg) {
   const embed = new EmbedBuilder()
     .setTitle("Claimed!")
     .setDescription(
-      `**${msg.author.username}** claimed **${spawn.name}** ${label}\n` +
-        `From: *${spawn.series}*`
+      `**${msg.author.username}** berhasil ngeklaim **${spawn.name}** ${label}\n` +
+        `From: *${spawn.series || "Unknown Series"}*`
     )
-    .setImage(spawn.image_url)
     .setColor(0x2ecc71)
-    .setFooter({ text: BOT_NAME })
+    .setFooter({
+      text: `${BOT_NAME} • Cek di ${PREFIX}${COMMANDS.koleksi}`,
+    })
     .setTimestamp();
+
+  if (isValidImageUrl(spawn.image_url)) {
+    embed.setImage(spawn.image_url.trim());
+  }
 
   return msg.reply({ embeds: [embed] });
 }

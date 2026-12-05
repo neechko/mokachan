@@ -9,15 +9,12 @@ if (!DATABASE_URL) {
   );
 }
 
-// Neon pooler/transaction mode is safer with prepare: false.
 const sql = postgres(DATABASE_URL, {
   max: 1,
   idle_timeout: 20,
   connect_timeout: 30,
   prepare: false,
   ssl: "require",
-
-  // Hide harmless PostgreSQL NOTICE messages unless DEBUG_MODE=true.
   onnotice: (notice) => {
     if (process.env.DEBUG_MODE === "true") {
       console.log("[PG NOTICE]", notice.message);
@@ -25,9 +22,6 @@ const sql = postgres(DATABASE_URL, {
   },
 });
 
-// Old SQLite stored timestamps as ISO TEXT.
-// PostgreSQL returns Date objects, so normalize them to ISO strings
-// for compatibility with older code.
 function iso(value) {
   if (!value) return null;
   return new Date(value).toISOString();
@@ -39,13 +33,18 @@ function toNumber(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-// Old SQLite anilist_id could be numeric, but also custom strings
-// like "wanderer" / "raiden-shogun". Neon stores it as TEXT.
-// For compatibility, numeric strings are returned as numbers.
 function normalizeAnilistId(value) {
   if (value === null || value === undefined) return null;
   const str = String(value);
   return /^\d+$/.test(str) ? Number(str) : str;
+}
+
+function resolveCharacterId(character) {
+  const candidate =
+    character?.anilistId ??
+    character?.id ??
+    `${character?.source || "card"}:${character?.name || "unknown"}`;
+  return String(candidate);
 }
 
 function mapSpawn(row) {
@@ -70,7 +69,7 @@ export async function initDB() {
     )
   `;
 
-    // ==================== TOKEN USAGE TRACKING ====================
+  // ==================== TOKEN USAGE TRACKING ====================
   await sql`
     CREATE TABLE IF NOT EXISTS token_usage (
       id BIGSERIAL PRIMARY KEY,
@@ -100,8 +99,8 @@ export async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_token_usage_model_created
     ON token_usage (model, created_at)
   `;
-  
-    await sql`
+
+  await sql`
     CREATE TABLE IF NOT EXISTS channel_message_log (
       id BIGSERIAL PRIMARY KEY,
       guild_id TEXT,
@@ -154,6 +153,7 @@ export async function initDB() {
       last_prompt TEXT DEFAULT '',
       last_response TEXT DEFAULT '',
       turns_since_summary INTEGER DEFAULT 0,
+      favorite_card_id BIGINT,
       updated_at TIMESTAMPTZ
     )
   `;
@@ -180,6 +180,7 @@ export async function initDB() {
       series TEXT,
       image_url TEXT,
       rarity TEXT,
+      source TEXT DEFAULT 'unknown',
       claimed_at TIMESTAMPTZ
     )
   `;
@@ -210,15 +211,36 @@ export async function initDB() {
     ON passive_chat_buffer (user_id, id ASC)
   `;
 
-  // Legacy compatibility:
-  // - anilist_id used to be INTEGER, but custom string IDs exist.
-  // - bot_settings.value could be null in SQLite.
+  // ==================== REMINDERS ====================
+  await sql`
+    CREATE TABLE IF NOT EXISTS reminders (
+      id BIGSERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      guild_id TEXT,
+      message TEXT NOT NULL,
+      remind_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      sent BOOLEAN NOT NULL DEFAULT FALSE
+    )
+  `;
+
+  await sql`
+    CREATE INDEX IF NOT EXISTS idx_reminders_due
+    ON reminders (sent, remind_at)
+  `;
+
+  // Legacy & schema migrations
   await sql`ALTER TABLE character_claims ALTER COLUMN anilist_id TYPE TEXT`;
   await sql`ALTER TABLE character_claims ALTER COLUMN anilist_id DROP NOT NULL`;
   await sql`ALTER TABLE channel_spawn ALTER COLUMN anilist_id TYPE TEXT`;
   await sql`ALTER TABLE bot_settings ALTER COLUMN value DROP NOT NULL`;
 
-  // Relationship XP columns for existing databases.
+  await sql`
+    ALTER TABLE character_claims
+    ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'unknown'
+  `;
+
   await sql`
     ALTER TABLE companion_memory
     ADD COLUMN IF NOT EXISTS relationship_xp INTEGER NOT NULL DEFAULT 0
@@ -259,7 +281,7 @@ export async function initDB() {
     ADD COLUMN IF NOT EXISTS xp_day_date TEXT NOT NULL DEFAULT ''
   `;
 
-    await sql`
+  await sql`
     ALTER TABLE companion_memory
     ADD COLUMN IF NOT EXISTS speech_style TEXT NOT NULL DEFAULT ''
   `;
@@ -269,10 +291,15 @@ export async function initDB() {
     ADD COLUMN IF NOT EXISTS style_sample_count INTEGER NOT NULL DEFAULT 0
   `;
 
+  await sql`
+    ALTER TABLE companion_memory
+    ADD COLUMN IF NOT EXISTS favorite_card_id BIGINT
+  `;
+
   return sql;
 }
 
-// ==================== SETTINGS (simple key-value) ====================
+// ==================== SETTINGS ====================
 
 export async function getSetting(key) {
   const rows = await sql`
@@ -286,6 +313,38 @@ export async function setSetting(key, value) {
     INSERT INTO bot_settings (key, value)
     VALUES (${key}, ${value ?? null})
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  `;
+}
+
+// ==================== REMINDERS ====================
+
+export async function createReminder({ userId, channelId, guildId, message, remindAt }) {
+  const rows = await sql`
+    INSERT INTO reminders (user_id, channel_id, guild_id, message, remind_at)
+    VALUES (${userId}, ${channelId}, ${guildId ?? null}, ${message}, ${new Date(remindAt)})
+    RETURNING id, remind_at
+  `;
+  return rows[0];
+}
+
+export async function getDueReminders(limit = 20) {
+  const rows = await sql`
+    SELECT id, user_id, channel_id, guild_id, message, remind_at
+    FROM reminders
+    WHERE sent = FALSE AND remind_at <= NOW()
+    ORDER BY remind_at ASC
+    LIMIT ${limit}
+  `;
+  return rows.map((r) => ({
+    ...r,
+    id: toNumber(r.id),
+    remind_at: iso(r.remind_at),
+  }));
+}
+
+export async function markReminderSent(id) {
+  await sql`
+    UPDATE reminders SET sent = TRUE WHERE id = ${id}
   `;
 }
 
@@ -336,7 +395,6 @@ export async function saveHistory(userId, prompt, result, model) {
     VALUES (${userId}, ${prompt}, ${result}, ${new Date()}, ${model})
   `;
 
-  // Auto-trim per user, same behavior as the old SQLite version.
   await sql`
     DELETE FROM history
     WHERE user_id = ${userId}
@@ -388,6 +446,7 @@ const DEFAULT_COMPANION = {
   last_prompt: "",
   last_response: "",
   turns_since_summary: 0,
+  favorite_card_id: null,
 };
 
 export async function getOrCreateCompanion(userId) {
@@ -398,6 +457,9 @@ export async function getOrCreateCompanion(userId) {
   if (rows[0]) {
     return {
       ...rows[0],
+      favorite_card_id: rows[0].favorite_card_id
+        ? toNumber(rows[0].favorite_card_id)
+        : null,
       updated_at: iso(rows[0].updated_at),
       last_interaction_at: iso(rows[0].last_interaction_at),
     };
@@ -421,6 +483,7 @@ export async function getOrCreateCompanion(userId) {
       last_prompt,
       last_response,
       turns_since_summary,
+      favorite_card_id,
       updated_at
     )
     VALUES (
@@ -440,6 +503,7 @@ export async function getOrCreateCompanion(userId) {
       ${DEFAULT_COMPANION.last_prompt},
       ${DEFAULT_COMPANION.last_response},
       ${DEFAULT_COMPANION.turns_since_summary},
+      ${DEFAULT_COMPANION.favorite_card_id},
       ${new Date()}
     )
   `;
@@ -468,6 +532,7 @@ export async function saveCompanion(userId, patch) {
       last_prompt = ${merged.last_prompt},
       last_response = ${merged.last_response},
       turns_since_summary = ${merged.turns_since_summary},
+      favorite_card_id = ${merged.favorite_card_id ?? null},
       updated_at = ${new Date()}
     WHERE user_id = ${userId}
   `;
@@ -488,7 +553,8 @@ export async function getCompanionPublicInfo(userId) {
       comfort,
       familiarity,
       summary,
-      facts
+      facts,
+      favorite_card_id
     FROM companion_memory
     WHERE user_id = ${userId}
   `;
@@ -496,7 +562,7 @@ export async function getCompanionPublicInfo(userId) {
   return rows[0];
 }
 
-// ==================== CHARACTER SPAWN (channel) ====================
+// ==================== CHARACTER SPAWN & COLLECTION ====================
 
 export async function getActiveSpawn(channelId) {
   const rows = await sql`
@@ -508,10 +574,7 @@ export async function getActiveSpawn(channelId) {
 
 export async function setSpawn(channelId, character) {
   const now = new Date();
-  const anilistId =
-    character.anilistId === null || character.anilistId === undefined
-      ? null
-      : String(character.anilistId);
+  const resolvedId = resolveCharacterId(character);
 
   await sql`
     INSERT INTO channel_spawn (
@@ -519,8 +582,8 @@ export async function setSpawn(channelId, character) {
       image_url, rarity, spawned_at
     )
     VALUES (
-      ${channelId}, ${now}, ${anilistId}, ${character.name}, ${character.series},
-      ${character.image}, ${character.rarity}, ${now}
+      ${channelId}, ${now}, ${resolvedId}, ${character.name}, ${character.series},
+      ${character.image || null}, ${character.rarity || "Common"}, ${now}
     )
     ON CONFLICT (channel_id) DO UPDATE SET
       last_spawn_at = EXCLUDED.last_spawn_at,
@@ -550,41 +613,80 @@ export async function clearSpawn(channelId) {
   `;
 }
 
-export async function claimActiveCharacter(channelId, userId) {
-  const spawn = await getActiveSpawn(channelId);
+// Atomic claim with row locking AND expiration check
+export async function claimActiveCharacter(channelId, userId, timeoutMs = 0) {
+  return sql.begin(async (tx) => {
+    const lockedRows = await tx`
+      SELECT *
+      FROM channel_spawn
+      WHERE channel_id = ${channelId}
+        AND anilist_id IS NOT NULL
+      FOR UPDATE
+    `;
 
-  if (!spawn || !spawn.anilist_id) {
-    return null;
-  }
+    const current = lockedRows[0];
+    if (!current || !current.anilist_id) {
+      return null;
+    }
 
-  await clearSpawn(channelId);
+    // Clear active spawn slots
+    await tx`
+      UPDATE channel_spawn
+      SET anilist_id = NULL,
+          name = NULL,
+          series = NULL,
+          image_url = NULL,
+          rarity = NULL
+      WHERE channel_id = ${channelId}
+    `;
 
-  await sql`
-    INSERT INTO character_claims (
-      user_id, anilist_id, name, series, image_url, rarity, claimed_at
-    )
-    VALUES (
-      ${userId},
-      ${String(spawn.anilist_id)},
-      ${spawn.name},
-      ${spawn.series},
-      ${spawn.image_url},
-      ${spawn.rarity},
-      ${new Date()}
-    )
-  `;
+    // Check if expired before someone could claim
+    if (
+      timeoutMs > 0 &&
+      current.spawned_at &&
+      Date.now() - new Date(current.spawned_at).getTime() >= timeoutMs
+    ) {
+      return { expired: true, name: current.name };
+    }
 
-  return spawn;
+    const spawn = mapSpawn(current);
+
+    await tx`
+      INSERT INTO character_claims (
+        user_id, anilist_id, name, series, image_url, rarity, claimed_at
+      )
+      VALUES (
+        ${userId},
+        ${String(spawn.anilist_id)},
+        ${spawn.name},
+        ${spawn.series},
+        ${spawn.image_url},
+        ${spawn.rarity},
+        ${new Date()}
+      )
+    `;
+
+    return spawn;
+  });
 }
 
-export async function getUserCollection(userId, limit = 100) {
-  const rows = await sql`
-    SELECT id, name, series, rarity, image_url, claimed_at
-    FROM character_claims
-    WHERE user_id = ${userId}
-    ORDER BY id DESC
-    LIMIT ${limit}
-  `;
+export async function getUserCollection(userId, limit = 100, rarity = null) {
+  const rows = rarity
+    ? await sql`
+        SELECT id, name, series, rarity, image_url, source, claimed_at
+        FROM character_claims
+        WHERE user_id = ${userId}
+          AND LOWER(rarity) = LOWER(${rarity})
+        ORDER BY id DESC
+        LIMIT ${limit}
+      `
+    : await sql`
+        SELECT id, name, series, rarity, image_url, source, claimed_at
+        FROM character_claims
+        WHERE user_id = ${userId}
+        ORDER BY id DESC
+        LIMIT ${limit}
+      `;
 
   return rows.map((row) => ({
     ...row,
@@ -603,23 +705,159 @@ export async function getUserCollectionCount(userId) {
   return rows[0]?.total || 0;
 }
 
+export async function findUserCard(userId, query) {
+  const clean = String(query || "").trim();
+  if (!clean) return null;
+
+  const idMatch = clean.match(/^#?(\d+)$/);
+  if (idMatch) {
+    const cardId = Number(idMatch[1]);
+    const rows = await sql`
+      SELECT id, user_id, name, series, rarity, image_url, source, claimed_at
+      FROM character_claims
+      WHERE user_id = ${userId} AND id = ${cardId}
+      LIMIT 1
+    `;
+    return rows[0] ? { ...rows[0], id: toNumber(rows[0].id) } : null;
+  }
+
+  const rows = await sql`
+    SELECT id, user_id, name, series, rarity, image_url, source, claimed_at
+    FROM character_claims
+    WHERE user_id = ${userId}
+      AND name ILIKE ${`%${clean}%`}
+    ORDER BY id DESC
+    LIMIT 1
+  `;
+
+  return rows[0] ? { ...rows[0], id: toNumber(rows[0].id) } : null;
+}
+
+export async function setFavoriteCard(userId, claimId) {
+  await getOrCreateCompanion(userId);
+
+  if (claimId === null) {
+    await sql`
+      UPDATE companion_memory
+      SET favorite_card_id = NULL, updated_at = ${new Date()}
+      WHERE user_id = ${userId}
+    `;
+    return { cleared: true };
+  }
+
+  const rows = await sql`
+    SELECT id, name, series, rarity, image_url
+    FROM character_claims
+    WHERE id = ${claimId} AND user_id = ${userId}
+    LIMIT 1
+  `;
+
+  if (!rows[0]) return null;
+
+  await sql`
+    UPDATE companion_memory
+    SET favorite_card_id = ${claimId}, updated_at = ${new Date()}
+    WHERE user_id = ${userId}
+  `;
+
+  return {
+    ...rows[0],
+    id: toNumber(rows[0].id),
+  };
+}
+
+export async function getFavoriteCard(userId) {
+  const rows = await sql`
+    SELECT cc.id, cc.name, cc.series, cc.rarity, cc.image_url
+    FROM companion_memory cm
+    JOIN character_claims cc
+      ON cm.favorite_card_id = cc.id
+     AND cc.user_id = cm.user_id
+    WHERE cm.user_id = ${userId}
+    LIMIT 1
+  `;
+
+  if (!rows[0]) return null;
+  return {
+    ...rows[0],
+    id: toNumber(rows[0].id),
+  };
+}
+
+export async function tradeCardsAtomic(userAId, cardAId, userBId, cardBId) {
+  return sql.begin(async (tx) => {
+    const rows = await tx`
+      SELECT id, user_id, name, series, rarity, image_url
+      FROM character_claims
+      WHERE id IN (${cardAId}, ${cardBId})
+      FOR UPDATE
+    `;
+
+    const cardA = rows.find((r) => toNumber(r.id) === Number(cardAId));
+    const cardB = rows.find((r) => toNumber(r.id) === Number(cardBId));
+
+    if (!cardA || !cardB || cardA.user_id !== userAId || cardB.user_id !== userBId) {
+      throw new Error("INVALID_OWNERSHIP");
+    }
+
+    await tx`
+      UPDATE character_claims SET user_id = ${userBId} WHERE id = ${cardAId}
+    `;
+    await tx`
+      UPDATE character_claims SET user_id = ${userAId} WHERE id = ${cardBId}
+    `;
+
+    // Unset favorite if a traded card was set as favorite
+    await tx`
+      UPDATE companion_memory
+      SET favorite_card_id = NULL
+      WHERE user_id = ${userAId} AND favorite_card_id = ${cardAId}
+    `;
+    await tx`
+      UPDATE companion_memory
+      SET favorite_card_id = NULL
+      WHERE user_id = ${userBId} AND favorite_card_id = ${cardBId}
+    `;
+
+    return {
+      cardA: { ...cardA, id: toNumber(cardA.id) },
+      cardB: { ...cardB, id: toNumber(cardB.id) },
+    };
+  });
+}
+
+export async function getTopCardCollectors(limit = 10) {
+  const rows = await sql`
+    SELECT
+      user_id,
+      COUNT(*)::int AS total_cards,
+      COUNT(*) FILTER (WHERE rarity = 'Legendary')::int AS legendary_count,
+      COUNT(*) FILTER (WHERE rarity = 'Epic')::int AS epic_count,
+      COUNT(*) FILTER (WHERE rarity = 'Rare')::int AS rare_count
+    FROM character_claims
+    GROUP BY user_id
+    ORDER BY total_cards DESC, legendary_count DESC, epic_count DESC
+    LIMIT ${limit}
+  `;
+
+  return rows;
+}
+
 export async function grantCharacterDirectly(userId, character) {
-  const anilistId =
-    character.anilistId === null || character.anilistId === undefined
-      ? null
-      : String(character.anilistId);
+  const resolvedId = resolveCharacterId(character);
 
   await sql`
     INSERT INTO character_claims (
-      user_id, anilist_id, name, series, image_url, rarity, claimed_at
+      user_id, anilist_id, name, series, image_url, rarity, source, claimed_at
     )
     VALUES (
       ${userId},
-      ${anilistId},
+      ${resolvedId},
       ${character.name},
       ${character.series},
-      ${character.image},
-      ${character.rarity},
+      ${character.image || null},
+      ${character.rarity || "Common"},
+      ${character.source || "admin"},
       ${new Date()}
     )
   `;
@@ -684,8 +922,6 @@ export async function clearPassiveBuffer(userId, uptoId = null) {
 }
 
 // ==================== VACUUM / STORAGE COMPATIBILITY ====================
-// PostgreSQL/Neon does not use SQLite VACUUM/incremental vacuum.
-// These functions remain exported so older commands do not crash.
 
 export async function vacuumDatabase({ force = false } = {}) {
   try {
@@ -696,8 +932,6 @@ export async function vacuumDatabase({ force = false } = {}) {
       forced: force,
     };
   } catch (error) {
-    // Some managed Postgres providers restrict manual VACUUM.
-    // Autovacuum still runs on the provider side.
     return {
       ok: false,
       skipped: true,
@@ -749,7 +983,7 @@ export async function getVacuumStatus() {
   };
 }
 
-// ==================== MODEL USAGE (for the stats feature) ====================
+// ==================== MODEL USAGE ====================
 
 export async function logModelUsage(model, success) {
   await sql`
@@ -792,8 +1026,6 @@ export async function getDatabaseSizeBytes() {
 }
 
 // ==================== CHANNEL MESSAGE LOG ====================
-// Persistent channel transcript. Discord's fetch window is limited and
-// ephemeral; this lets registered context channels retain deeper history.
 
 export async function logChannelMessage({
   guildId,
@@ -871,7 +1103,6 @@ export async function getSpeechStyle(userId) {
   }
 }
 
-// Server-wide register, stored in the existing key-value table.
 export async function saveGuildStyle(guildId, profile) {
   await sql`
     INSERT INTO bot_settings (key, value)
@@ -893,7 +1124,6 @@ export async function getGuildStyle(guildId) {
   }
 }
 
-// Recent messages by one author in one channel, for style sampling.
 export async function getAuthorChannelSamples(channelId, authorId, limit = 80) {
   const rows = await sql`
     SELECT content FROM channel_message_log
@@ -933,16 +1163,16 @@ export async function logTokenUsage({
 
 export async function getTokenUsageStats(userId, days = 7) {
   let rows;
-  
+
   if (userId) {
     rows = await sql`
       SELECT
         DATE(created_at) AS date,
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS total_prompt_tokens,
-        SUM(completion_tokens) AS total_completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS total_cost_usd
       FROM token_usage
       WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
         AND user_id = ${userId}
@@ -954,10 +1184,10 @@ export async function getTokenUsageStats(userId, days = 7) {
       SELECT
         DATE(created_at) AS date,
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS total_prompt_tokens,
-        SUM(completion_tokens) AS total_completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS total_cost_usd
       FROM token_usage
       WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
       GROUP BY DATE(created_at)
@@ -970,16 +1200,16 @@ export async function getTokenUsageStats(userId, days = 7) {
 
 export async function getTokenUsageByModel(userId, days = 7) {
   let rows;
-  
+
   if (userId) {
     rows = await sql`
       SELECT
         model,
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS total_prompt_tokens,
-        SUM(completion_tokens) AS total_completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS total_cost_usd
       FROM token_usage
       WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
         AND user_id = ${userId}
@@ -991,10 +1221,10 @@ export async function getTokenUsageByModel(userId, days = 7) {
       SELECT
         model,
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS total_prompt_tokens,
-        SUM(completion_tokens) AS total_completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS total_cost_usd
       FROM token_usage
       WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
       GROUP BY model
@@ -1010,8 +1240,8 @@ export async function getTopTokenUsers(days = 7, limit = 10) {
     SELECT
       user_id,
       COUNT(*) AS request_count,
-      SUM(total_tokens) AS total_tokens,
-      SUM(COALESCE(cost_usd, 0)) AS total_cost_usd
+      COALESCE(SUM(total_tokens), 0) AS total_tokens,
+      COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS total_cost_usd
     FROM token_usage
     WHERE created_at >= NOW() - ${days} * INTERVAL '1 day'
       AND user_id IS NOT NULL
@@ -1025,15 +1255,15 @@ export async function getTopTokenUsers(days = 7, limit = 10) {
 
 export async function getTodayTokenUsage(userId) {
   let rows;
-  
+
   if (userId) {
     rows = await sql`
       SELECT
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS prompt_tokens,
-        SUM(completion_tokens) AS completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost_usd
       FROM token_usage
       WHERE DATE(created_at) = CURRENT_DATE
         AND user_id = ${userId}
@@ -1042,10 +1272,10 @@ export async function getTodayTokenUsage(userId) {
     rows = await sql`
       SELECT
         COUNT(*) AS request_count,
-        SUM(prompt_tokens) AS prompt_tokens,
-        SUM(completion_tokens) AS completion_tokens,
-        SUM(total_tokens) AS total_tokens,
-        SUM(COALESCE(cost_usd, 0)) AS cost_usd
+        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost_usd
       FROM token_usage
       WHERE DATE(created_at) = CURRENT_DATE
     `;
@@ -1069,7 +1299,6 @@ export async function pruneTokenUsage(retainDays = 30) {
   return result.count;
 }
 
-// Optional: for graceful shutdown in index.js
 export async function closeDB() {
   await sql.end();
 }
